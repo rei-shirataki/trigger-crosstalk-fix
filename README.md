@@ -111,6 +111,7 @@ g++ -std=c++17 -isystem <openvr/headers> -o test_hook tests/test_hook.cpp && ./t
 g++ -std=c++17 -o test_compensate tests/test_compensate.cpp && ./test_compensate table.txt    # 補正コア
 python3 tests/gen_synth.py synth.csv && python3 tools/fit.py --csv synth.csv --out table.txt   # フィット
 python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り
+python3 tests/test_consistency.py                                                              # Python と C++ に二重に書いた定数・共有メモリの並びが揃っているか
 TDC_TEST_COMPENSATE=./test_compensate python3 tests/e2e_mock.py                                # 擬似コントローラーで 録画→適用→補正 を通す
 python3 tools/ui_server.py --mock                                                              # 実機なしで画面を試す(--browser でブラウザ、--no-browser で画面なし)
 ```
