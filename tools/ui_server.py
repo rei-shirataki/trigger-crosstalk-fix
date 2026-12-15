@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""設定画面。ローカルサーバー(http://127.0.0.1:8765/)を立て、専用ウィンドウで開く。
+
+  python ui_server.py            # SteamVR に接続(SteamVR を起動しておく)
+  python ui_server.py --mock     # 実機なしの動作確認用。擬似コントローラーとドライバーを動かす
+  python ui_server.py --browser  # ウィンドウではなくブラウザで開く
+
+ウィンドウは pywebview(Windows では Edge WebView2)で開く。pywebview が無い、または開けないときはブラウザで開く。
+ウィンドウを閉じると終了する。
+
+画面は ../ui/app.html。測定・フィット・適用は measure.py / fit.py と同じ処理を使う。
+設定フォルダ(既定 %LOCALAPPDATA%/TriggerDriftComp、環境変数 TDC_DIR で変更可)に
+samples.csv, table.txt, enabled.txt を置く。ドライバーは table.txt と enabled.txt を約1秒ごとに読み直す。
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fit  # noqa: E402
+from tdc_common import (HANDS, RawShm, cancel_resume, config_dir, get_enabled as _get_enabled,  # noqa: E402
+                        pause_enabled, resume_enabled, set_enabled as _set_enabled)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def resource(rel):
+    """同梱ファイルの場所。PyInstaller で exe にしたときは展開先(_MEIPASS)から読む"""
+    return Path(getattr(sys, "_MEIPASS", ROOT)) / rel
+
+
+PHASES = {
+    "pull": ("スティックを離して、トリガーをゆっくり引いて戻す。引き切ったら強弱をつけて握り込む", 24.0),
+    "circle0": ("トリガーを離して、スティックを端まで倒して円を描く", 16.0),
+    "circle1": ("トリガーを引いたまま、スティックを端まで倒して円を描く", 16.0),
+}
+STEP_ORDER = ["pull", "circle0", "circle1"]
+COUNTDOWN = 3.0
+RATE = 90.0
+
+
+CFG = config_dir()
+CSV_PATH = CFG / "samples.csv"
+TABLE_PATH = CFG / "table.txt"
+ENABLED_PATH = CFG / "enabled.txt"
+LOCK = threading.Lock()  # samples.csv / table.txt / enabled.txt の更新をまとめる
+
+
+# ---------- 設定ファイル ----------
+def get_enabled():
+    return _get_enabled(CFG)
+
+
+def set_enabled(v):
+    _set_enabled(v, CFG)
+
+
+def read_csv_rows():
+    """samples.csv の行(見出しを含む)。空行は飛ばす"""
+    if not CSV_PATH.exists():
+        return []
+    with open(CSV_PATH, newline="") as f:
+        return [r for r in csv.reader(f) if r]
+
+
+def table_offsets(hand):
+    """適用済み table.txt の (off_x, off_y)。無ければ None"""
+    blocks = fit.read_existing(str(TABLE_PATH))
+    b = blocks.get(hand)
+    if not b:
+        return None
+    ox = oy = None
+    for line in b:
+        k, *rest = line.split()
+        if k == "off_x":
+            ox = [float(v) for v in rest]
+        elif k == "off_y":
+            oy = [float(v) for v in rest]
+    return (ox, oy) if ox and oy else None
+
+
+def lerp_table(arr, t):
+    if not arr or len(arr) < 2:
+        return 0.0
+    p = min(max(t, 0.0), 1.0) * (len(arr) - 1)
+    i = min(int(p), len(arr) - 2)
+    return arr[i] + (arr[i + 1] - arr[i]) * (p - i)
+
+
+# ---------- SteamVR へのドライバー登録 ----------
+def openvr_paths_file():
+    p = os.environ.get("TDC_OPENVR_PATHS")  # テスト用の差し替え
+    if p:
+        return Path(p)
+    base = os.environ.get("LOCALAPPDATA")
+    if base:
+        return Path(base) / "openvr" / "openvrpaths.vrpath"
+    return Path.home() / ".config" / "openvr" / "openvrpaths.vrpath"
+
+
+def find_driver_dir():
+    """配布フォルダの driver/triggerdriftcomp を探す。見つからなければ (None, 理由)"""
+    cands = []
+    env = os.environ.get("TDC_DRIVER_DIR")
+    if env:
+        cands.append(Path(env))
+    if getattr(sys, "frozen", False):
+        cands.append(Path(sys.executable).resolve().parent / "driver" / "triggerdriftcomp")
+    cands += [ROOT / "driver" / "triggerdriftcomp", ROOT / "build" / "package" / "triggerdriftcomp"]
+    for c in cands:
+        if (c / "driver.vrdrivermanifest").exists():
+            if os.name == "nt" and not (c / "bin" / "win64" / "driver_triggerdriftcomp.dll").exists():
+                return None, "driver_triggerdriftcomp.dll がありません"
+            return c.resolve(), None
+    return None, "driver\\triggerdriftcomp が見つかりません"
+
+
+def _norm(p):
+    return os.path.normcase(os.path.normpath(str(p)))
+
+
+def _read_paths():
+    return json.loads(openvr_paths_file().read_text(encoding="utf-8"))
+
+
+def steamvr_running():
+    if os.name != "nt":
+        return False
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq vrserver.exe"], capture_output=True, text=True,
+                             timeout=10, creationflags=0x08000000).stdout  # CREATE_NO_WINDOW
+        return "vrserver.exe" in out.lower()
+    except Exception:
+        return False
+
+
+def driver_status():
+    d, why = find_driver_dir()
+    pf = openvr_paths_file()
+    info = {"dir_found": d is not None, "dir_error": why, "paths_file": pf.exists(), "registered": False,
+            "steamvr_running": steamvr_running()}
+    if d is not None and pf.exists():
+        try:
+            ext = _read_paths().get("external_drivers") or []
+            info["registered"] = any(_norm(e) == _norm(d) for e in ext)
+        except (OSError, ValueError) as e:
+            info["dir_error"] = f"openvrpaths.vrpath を読めません: {e}"
+    return info
+
+
+def register_driver():
+    st = driver_status()
+    if not st["dir_found"]:
+        return {"error": f"ドライバーが見つかりません ({st['dir_error']})。配布フォルダのまま実行しているか確認してください"}, 409
+    if st["registered"]:
+        return {"registered": True, "already": True, "steamvr_running": st["steamvr_running"]}
+    if not st["paths_file"]:
+        return {"error": "SteamVR をまだ一度も起動していないようです。SteamVR を起動してから、もう一度試してください"}, 409
+    d, _ = find_driver_dir()
+    pf = openvr_paths_file()
+    method = None
+    try:
+        data = _read_paths()
+        # 公式ツール vrpathreg があればそれを使う(SteamVR の場所は同じファイルの runtime に書いてある)
+        if os.name == "nt":
+            for rt in data.get("runtime") or []:
+                exe = Path(rt) / "bin" / "win64" / "vrpathreg.exe"
+                if exe.exists():
+                    r = subprocess.run([str(exe), "adddriver", str(d)], capture_output=True, text=True,
+                                       timeout=20, creationflags=0x08000000)
+                    if r.returncode == 0:
+                        method = "vrpathreg"
+                    break
+        if method is None:  # vrpathreg が使えないときは、同じ内容を直接書く
+            bak = pf.with_name(pf.name + ".bak")
+            if not bak.exists():
+                shutil.copy2(pf, bak)
+            data = _read_paths()
+            ext = data.get("external_drivers") or []
+            ext.append(str(d))
+            data["external_drivers"] = ext
+            tmp = pf.with_name(pf.name + ".tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, pf)
+            method = "json"
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return {"error": f"登録に失敗しました: {e}"}, 500
+    st = driver_status()
+    if not st["registered"]:
+        return {"error": "登録したはずですが、確認できませんでした。install.bat を試してください"}, 500
+    return {"registered": True, "method": method, "steamvr_running": st["steamvr_running"]}
+
+
+# ---------- コントローラー入力 ----------
+class Reader:
+    """最新のサンプルを手ごとに保持する。
+    x, y は SteamVR に届いている値(補正が効いていれば補正後)、raw_x, raw_y はドライバーが受け取った生の値。
+    raw_ok が False のとき(古いドライバーなど)は生の値が分からない"""
+
+    def __init__(self):
+        self.latest = {h: self.disconnected() for h in HANDS}
+        self.vr_ok = False
+        self.message = ""
+
+    @staticmethod
+    def disconnected():
+        return {"connected": False, "trigger": 0.0, "x": 0.0, "y": 0.0,
+                "raw_x": 0.0, "raw_y": 0.0, "raw_trigger": 0.0, "raw_ok": False}
+
+    def get(self, hand):
+        return dict(self.latest[hand])
+
+
+class VrReader(Reader):
+    def __init__(self, stick_axis=0, trigger_axis=1):
+        super().__init__()
+        self.stick_axis, self.trigger_axis = stick_axis, trigger_axis
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        try:
+            import openvr
+        except ImportError:
+            self.message = "pyopenvr が必要です: pip install openvr"
+            return
+        vrs = None
+        shm = RawShm()
+        while True:
+            if vrs is None:
+                try:
+                    openvr.init(openvr.VRApplication_Other)
+                    vrs = openvr.VRSystem()
+                    self.vr_ok = True
+                    self.message = ""
+                except Exception as e:  # SteamVR 未起動など
+                    self.vr_ok = False
+                    self.message = f"SteamVR に接続できません。SteamVR を起動してください ({type(e).__name__} {e})"
+                    time.sleep(2.0)
+                    continue
+            for hand in HANDS:
+                role = openvr.TrackedControllerRole_LeftHand if hand == "left" else openvr.TrackedControllerRole_RightHand
+                s = self.disconnected()
+                try:
+                    idx = vrs.getTrackedDeviceIndexForControllerRole(role)
+                    if idx != openvr.k_unTrackedDeviceIndexInvalid and vrs.isTrackedDeviceConnected(idx):
+                        ok, st = vrs.getControllerState(idx)
+                        if ok:
+                            ax = st.rAxis[self.stick_axis]
+                            trig = float(st.rAxis[self.trigger_axis].x)
+                            s = {"connected": True, "trigger": trig, "x": float(ax.x), "y": float(ax.y),
+                                 "raw_x": float(ax.x), "raw_y": float(ax.y), "raw_trigger": trig, "raw_ok": False}
+                            raw = shm.get(hand)
+                            if raw:
+                                # トリガーも共有メモリの値を使い、スティックと同じ瞬間の組にする
+                                s["raw_x"], s["raw_y"], s["raw_trigger"], s["raw_ok"] = raw[0], raw[1], raw[2], True
+                except Exception:
+                    # SteamVR が終了した。古い値を「接続中」のまま残すと、止まった値を録画できてしまう
+                    vrs = None
+                    self.vr_ok = False
+                    self.latest = {h: self.disconnected() for h in HANDS}
+                    try:
+                        openvr.shutdown()
+                    except Exception:
+                        pass
+                    break
+                self.latest[hand] = s
+            time.sleep(1 / 120)
+
+
+class MockReader(Reader):
+    """実機なしで全体を試すための擬似コントローラーと擬似ドライバー。
+    ずれは 0.10 t^2 / -0.06 t (右手は符号反転)。適用済みテーブルがあれば、ドライバーと同じように引き算する"""
+
+    def __init__(self, recorder_getter):
+        super().__init__()
+        self.vr_ok = True
+        self.recorder_getter = recorder_getter
+        self.t0 = time.time()
+        self._cache = {}
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def true_drift(self, hand, t):
+        k = 1.0 if hand == "left" else -1.0
+        return k * 0.10 * t * t, k * -0.06 * t
+
+    def driver_offset(self, hand, t):
+        if not get_enabled():
+            return 0.0, 0.0
+        mt = TABLE_PATH.stat().st_mtime if TABLE_PATH.exists() else None
+        if self._cache.get("mt") != mt:
+            self._cache = {"mt": mt, **{h: table_offsets(h) for h in HANDS}}
+        off = self._cache.get(hand)
+        return (lerp_table(off[0], t), lerp_table(off[1], t)) if off else (0.0, 0.0)
+
+    def loop(self):
+        while True:
+            now = time.time() - self.t0
+            rec = self.recorder_getter()
+            phase = rec.phase if rec and rec.recording and rec.counting_done else None
+            for hand in HANDS:
+                a = now * 1.0
+                if phase == "pull":
+                    t, sx, sy = 0.5 - 0.5 * math.cos(2 * math.pi * now / 6.0), 0.0, 0.0
+                elif phase == "circle0":
+                    t, sx, sy = 0.0, 0.95 * math.cos(a), 0.95 * math.sin(a)
+                elif phase == "circle1":
+                    t, sx, sy = 1.0, 0.95 * math.cos(a), 0.95 * math.sin(a)
+                else:
+                    t, sx, sy = 0.5 - 0.5 * math.cos(2 * math.pi * now / 8.0), 0.0, 0.0
+                dx, dy = self.true_drift(hand, t)
+                ox, oy = self.driver_offset(hand, t)
+                rx, ry = max(-1, min(1, sx + dx)), max(-1, min(1, sy + dy))
+                self.latest[hand] = {"connected": True, "trigger": t,
+                                     "x": max(-1, min(1, rx - ox)), "y": max(-1, min(1, ry - oy)),
+                                     "raw_x": rx, "raw_y": ry, "raw_trigger": t, "raw_ok": True}
+            time.sleep(1 / RATE)
+
+
+# ---------- 録画 ----------
+class Recorder:
+    def __init__(self, reader, hand, phase, seconds):
+        self.reader, self.hand, self.phase, self.seconds = reader, hand, phase, seconds
+        self.recording = True
+        self.counting_done = False
+        self.ok = False
+        self.progress = 0.0
+        self.samples = 0
+        self.message = "準備中"
+        self._stop = False
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        paused = False
+        try:
+            # ドライバーから生の値が来ていれば、補正はかけたままでよい。
+            # 来ていない(古いドライバー)ときだけ、記録する値が補正後にならないよう補正を止める。
+            # 止めると、録画中に exe を閉じたときに補正がオフのまま残りうるので、止めずに済むならそうする
+            use_raw = self.reader.get(self.hand)["raw_ok"]
+            if not use_raw:
+                paused = pause_enabled(CFG)  # ドライバーが読み直すまでの約1秒は、下のカウントダウンで待つ
+            guide = PHASES[self.phase][0]
+            t0 = time.time()
+            while time.time() - t0 < COUNTDOWN and not self._stop:
+                self.message = f"あと{COUNTDOWN - (time.time() - t0):.0f}秒で開始: {guide}"
+                time.sleep(0.05)
+            self.counting_done = True
+            rows = []
+            t0 = time.time()
+            while not self._stop:
+                now = time.time() - t0
+                if now >= self.seconds:
+                    break
+                s = self.reader.get(self.hand)
+                if s["connected"]:
+                    if use_raw:
+                        # 補正はかかったままなので、生の値が途切れた瞬間のサンプルは混ぜない
+                        if s["raw_ok"]:
+                            rows.append((now, s["raw_trigger"], s["raw_x"], s["raw_y"]))
+                    else:
+                        rows.append((now, s["trigger"], s["x"], s["y"]))
+                self.samples = len(rows)
+                self.progress = now / self.seconds
+                self.message = f"記録中 {len(rows)} サンプル: {guide}"
+                time.sleep(1 / RATE)
+            if self._stop:
+                self.message = "中断しました"
+                return
+            self.progress = 1.0
+            err = self.validate(rows)
+            if err:
+                self.message = err
+                return
+            self.save(rows)
+            self.ok = True
+            self.message = f"記録完了 {len(rows)} サンプル"
+        finally:
+            if paused:
+                resume_enabled(CFG)
+            self.recording = False
+
+    def validate(self, rows):
+        if len(rows) < 100:
+            return "サンプルが少なすぎます。コントローラーが接続されているか確認してください"
+        trig = [r[1] for r in rows]
+        r_max = max(math.hypot(r[2], r[3]) for r in rows)
+        # 開始直後と終了間際は人の操作が追いつかないので、全サンプルではなく大半で判定する
+        frac = lambda pred: sum(1 for t in trig if pred(t)) / len(trig)
+        if self.phase == "pull" and max(trig) < 0.8:
+            return "トリガーを最後まで引けていません。もう一度記録してください"
+        if self.phase == "circle1" and frac(lambda t: t >= 0.8) < 0.7:
+            return "トリガーを引き続けられていません。もう一度記録してください"
+        if self.phase == "circle0" and frac(lambda t: t < 0.1) < 0.7:
+            return "トリガーを離したままにできていません。もう一度記録してください"
+        if self.phase in ("circle0", "circle1") and r_max < 0.6:
+            return "スティックを端まで倒せていません。もう一度記録してください"
+        return None
+
+    def save(self, rows):
+        with LOCK:
+            # 同じ手・同じステップの古い記録は置き換える
+            keep = [r for r in read_csv_rows()[1:] if len(r) >= 2 and not (r[0] == self.hand and r[1] == self.phase)]
+            with open(CSV_PATH, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["hand", "phase", "time", "trigger", "x", "y"])
+                w.writerows(keep)
+                for t, tr, x, y in rows:
+                    w.writerow([self.hand, self.phase, f"{t:.4f}", f"{tr:.5f}", f"{x:.5f}", f"{y:.5f}"])
+
+
+# ---------- API ----------
+class State:
+    reader: Reader = None
+    recorder: Recorder = None
+
+
+def status():
+    data = fit.load(str(CSV_PATH))
+    out = {"enabled": get_enabled(), "vr_ok": STATE.reader.vr_ok, "message": STATE.reader.message,
+           "driver": driver_status(), "hands": {}}
+    for h in HANDS:
+        steps = [(h, p) in data for p in STEP_ORDER]
+        ox, oy, diag = [], [], None
+        if (h, "pull") in data:
+            try:
+                a, b, d = fit.fit_hand(data[(h, "pull")], 33)
+                ox, oy, diag = a.tolist(), b.tolist(), d
+            except ValueError:
+                pass
+        out["hands"][h] = {"steps": steps, "off_x": ox, "off_y": oy,
+                           "applied": table_offsets(h) is not None,
+                           "before_max": diag["before_max"] if diag else None,
+                           "after_max": diag["after_max"] if diag else None}
+    return out
+
+
+def api_get(path, q):
+    if path == "/api/status":
+        return status()
+    if path == "/api/live":
+        hand = (q.get("hand") or ["left"])[0]
+        if hand not in HANDS:
+            return {"error": "hand が不正です"}, 400
+        return STATE.reader.get(hand)
+    if path == "/api/record/status":
+        r = STATE.recorder
+        if not r:
+            return {"recording": False, "ok": False, "progress": 0, "samples": 0, "message": "待機中"}
+        return {"recording": r.recording, "ok": r.ok, "progress": r.progress, "samples": r.samples,
+                "message": r.message, "phase": r.phase, "hand": r.hand}
+    return {"error": "not found"}, 404
+
+
+def api_post(path, body):
+    if path == "/api/enabled":
+        cancel_resume(CFG)  # 録画中に切り替えられたら、録画の終わりに元へ戻さない
+        set_enabled(bool(body.get("enabled")))
+        return {"enabled": get_enabled()}
+    if path == "/api/record":
+        if STATE.recorder and STATE.recorder.recording:
+            return {"error": "すでに記録中です"}, 409
+        hand, phase = body.get("hand"), body.get("phase")
+        if hand not in HANDS or phase not in PHASES:
+            return {"error": "hand / phase が不正です"}, 400
+        seconds = float(body.get("seconds") or PHASES[phase][1])
+        if not 2.0 <= seconds <= 120.0:
+            return {"error": "seconds は 2〜120"}, 400
+        if not STATE.reader.get(hand)["connected"]:
+            return {"error": f"{'左' if hand == 'left' else '右'}手のコントローラーが見つかりません"}, 409
+        STATE.recorder = Recorder(STATE.reader, hand, phase, seconds)
+        return {"started": True}
+    if path == "/api/record/stop":
+        if STATE.recorder:
+            STATE.recorder.stop()
+        return {"stopped": True}
+    if path == "/api/apply":
+        hand = body.get("hand")
+        if hand not in HANDS:
+            return {"error": "hand が不正です"}, 400
+        with LOCK:
+            try:
+                ox, oy, d, tilt = fit.apply_hand(str(CSV_PATH), str(TABLE_PATH), hand)
+            except ValueError as e:
+                return {"error": str(e)}, 400
+        res = {"before_max": d["before_max"], "after_max": d["after_max"], "samples": d["samples"], "tilt": None}
+        if tilt:
+            res["tilt"] = {"dev": tilt[0], "ok": fit.tilt_ok(tilt[0], tilt[2]),
+                           "verdict": fit.tilt_verdict(tilt[0], tilt[2])}
+        return res
+    if path == "/api/driver/register":
+        return register_driver()
+    if path == "/api/reset":
+        hand = body.get("hand")
+        if hand not in HANDS:
+            return {"error": "hand が不正です"}, 400
+        with LOCK:
+            if CSV_PATH.exists():
+                rows = read_csv_rows()
+                head, rest = rows[:1], [r for r in rows[1:] if r[0] != hand]
+                with open(CSV_PATH, "w", newline="") as f:
+                    csv.writer(f).writerows(head + rest)
+        return {"reset": True}
+    return {"error": "not found"}, 404
+
+
+STATE = State()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "TriggerDriftComp"
+
+    def log_message(self, *a):  # 毎回のアクセスログは出さない
+        pass
+
+    def _host_ok(self):
+        # DNS rebinding 対策: 自分のアドレス宛てのリクエストだけ受ける
+        host = (self.headers.get("Host") or "").lower()
+        return host in (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}")
+
+    def _send(self, code, payload, ctype="application/json; charset=utf-8"):
+        body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _reply(self, result):
+        code = 200
+        if isinstance(result, tuple):
+            result, code = result
+        self._send(code, result)
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "forbidden"})
+        u = urlparse(self.path)
+        try:
+            if u.path == "/":
+                html = resource("ui/app.html").read_bytes()
+                return self._send(200, html, "text/html; charset=utf-8")
+            if u.path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+            if u.path.startswith("/api/"):
+                return self._reply(api_get(u.path, parse_qs(u.query)))
+            self._send(404, {"error": "not found"})
+        except Exception as e:  # samples.csv が壊れている など。応答を返さないと画面が固まる
+            self._send(500, {"error": f"内部エラー: {e}"})
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "forbidden"})
+        origin = self.headers.get("Origin")
+        if origin and origin not in (f"http://127.0.0.1:{self.server.server_port}",
+                                     f"http://localhost:{self.server.server_port}"):
+            return self._send(403, {"error": "forbidden origin"})
+        if "application/json" not in (self.headers.get("Content-Type") or ""):
+            return self._send(415, {"error": "application/json で送ってください"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            return self._send(400, {"error": "JSON が不正です"})
+        u = urlparse(self.path)
+        try:
+            self._reply(api_post(u.path, body))
+        except Exception as e:  # 想定外でもサーバーは落とさない
+            self._send(500, {"error": f"内部エラー: {e}"})
+
+
+WINDOW_TITLE = "TriggerDriftComp"
+
+
+def open_window(url):
+    """専用ウィンドウ(pywebview。Windows では Edge WebView2)で画面を開き、閉じられるまで待つ。
+    pywebview や WebView2 が無くて開けなければ False を返す(呼び出し側がブラウザで開く)"""
+    try:
+        import webview
+    except ImportError:
+        return False
+    try:
+        # 画面の内容は最大 1120px 幅。960px 以下では1列に組み替わるので、最小幅はそれより狭くてよい
+        webview.create_window(WINDOW_TITLE, url, width=1180, height=860, min_size=(640, 560))
+        webview.start()
+    except Exception as e:
+        print(f"ウィンドウを開けませんでした ({type(e).__name__}: {e})。ブラウザで開きます")
+        return False
+    return True
+
+
+def wait_in_browser_mode(url, has_console):
+    """ブラウザで開いたあと、終了の指示を待つ"""
+    webbrowser.open(url)
+    if not has_console and os.name == "nt":
+        # コンソールの無い exe では Ctrl+C も閉じるボタンも無いので、終了用のダイアログを出す
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            None, f"ブラウザで設定画面を開きました。\n{url}\n\nOK を押すと終了します。", WINDOW_TITLE, 0x40)
+        return
+    while True:  # Ctrl+C で抜ける
+        time.sleep(1)
+
+
+def make_server(port):
+    try:
+        return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        # もう1つ起動している など。画面はこちらで開くので、空いているポートでよい
+        print(f"ポート {port} が使えないので、空いているポートを使います")
+        return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--mock", action="store_true", help="実機なしの動作確認モード")
+    ap.add_argument("--browser", action="store_true", help="専用ウィンドウではなくブラウザで開く")
+    ap.add_argument("--no-browser", action="store_true", help="画面を開かずにサーバーだけ動かす(テスト用)")
+    ap.add_argument("--stick-axis", type=int, default=0)
+    ap.add_argument("--trigger-axis", type=int, default=1)
+    args = ap.parse_args()
+
+    # コンソールの無い exe(PyInstaller --noconsole)では標準出力が無いので、設定フォルダのログに書く
+    has_console = sys.stdout is not None
+    if sys.stdout is None or sys.stderr is None:
+        log = open(CFG / "ui.log", "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or log
+        sys.stderr = sys.stderr or log
+        print(f"---- {time.strftime('%Y-%m-%d %H:%M:%S')} 起動")
+
+    if resume_enabled(CFG):  # 前回、録画中に終了して補正が止まったままになっていた
+        print("前回の録画中に止めた補正をオンに戻しました")
+    STATE.reader = MockReader(lambda: STATE.recorder) if args.mock else VrReader(args.stick_axis, args.trigger_axis)
+    srv = make_server(args.port)
+    url = f"http://127.0.0.1:{srv.server_port}/"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"設定フォルダ: {CFG}")
+    print(f"{url} で待ち受け中{' (mock)' if args.mock else ''}")
+    try:
+        if args.no_browser:
+            while True:
+                time.sleep(1)
+        elif args.browser or not open_window(url):
+            wait_in_browser_mode(url, has_console)
+        # ウィンドウを閉じたら終了する
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if STATE.recorder:
+            STATE.recorder.stop()
+        resume_enabled(CFG)  # 録画の途中で閉じられ、補正を止めたままのときに戻す
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()

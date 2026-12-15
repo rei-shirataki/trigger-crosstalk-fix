@@ -1,0 +1,178 @@
+// TriggerDriftComp: SteamVR ドライバー本体。
+// vrserver に読み込まれ、IVRDriverInput をフックして、トリガー深さに応じたスティック補正をかける。
+//
+// 設定フォルダ: %LOCALAPPDATA%/TriggerDriftComp (Windows のパス区切りは \ だが、コメント末尾に置くと次の行を巻き込む)
+//   table.txt   fit.py / 設定画面が書くずれ量テーブル。更新すると再起動なしで反映される
+//   enabled.txt  "0" なら補正オフ、それ以外(無い場合も)はオン
+#include <openvr_driver.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "hook.hpp"
+
+#ifdef _WIN32
+#define TDC_EXPORT extern "C" __declspec(dllexport)
+#else
+#define TDC_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void log_line(const std::string& s) {
+  if (vr::VRDriverLog()) vr::VRDriverLog()->Log(("[TriggerDriftComp] " + s + "\n").c_str());
+}
+
+fs::path config_dir() {
+  const char* base = std::getenv("LOCALAPPDATA");
+  if (!base) base = std::getenv("HOME");
+  return fs::path(base ? base : ".") / "TriggerDriftComp";
+}
+
+bool read_file(const fs::path& p, std::string& out) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return false;
+  std::stringstream ss;
+  ss << f.rdbuf();
+  out = ss.str();
+  return true;
+}
+
+class Provider : public vr::IServerTrackedDeviceProvider {
+ public:
+  vr::EVRInitError Init(vr::IVRDriverContext* ctx) override {
+    VR_INIT_SERVER_DRIVER_CONTEXT(ctx);
+    dir_ = config_dir();
+    std::error_code ec;
+    fs::create_directories(dir_, ec);
+    log_line("起動。設定フォルダ: " + dir_.string());
+
+    tdc_hook::Env env;
+    env.log = log_line;
+    env.role_of = [](uint64_t container) {
+      vr::ETrackedPropertyError e = vr::TrackedProp_Success;
+      const int32_t role = vr::VRProperties()->GetInt32Property(container, vr::Prop_ControllerRoleHint_Int32, &e);
+      if (e != vr::TrackedProp_Success) return 0;
+      return role == vr::TrackedControllerRole_LeftHand ? 1 : (role == vr::TrackedControllerRole_RightHand ? 2 : 0);
+    };
+    if (!tdc_hook::Hook::instance().install(vr::VRDriverInput(), env)) {
+      log_line("フックの差し込みに失敗しました。補正は無効です");
+    } else {
+      log_line("フックを差し込みました");
+    }
+    reload(true);
+    return vr::VRInitError_None;
+  }
+
+  void Cleanup() override {
+    tdc_hook::Hook::instance().uninstall();
+    log_line("終了");
+  }
+
+  const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
+
+  void RunFrame() override {
+    ++frame_;
+    if (frame_ % 90 == 0) reload(false);           // 約1秒ごとに設定ファイルを確認
+    if (frame_ % (90 * 30) == 0) report_stats();   // 約30秒ごとにフックの稼働状況をログに出す
+  }
+
+  bool ShouldBlockStandbyMode() override { return false; }
+  void EnterStandby() override {}
+  void LeaveStandby() override {}
+
+ private:
+  static fs::file_time_type mtime(const fs::path& p) {
+    std::error_code ec;
+    auto t = fs::last_write_time(p, ec);
+    return ec ? fs::file_time_type::min() : t;
+  }
+
+  void reload(bool first) {
+    auto& hook = tdc_hook::Hook::instance();
+
+    const fs::path tp = dir_ / "table.txt";
+    const auto tm = mtime(tp);
+    if (first || tm != table_mtime_) {
+      std::string text;
+      if (read_file(tp, text)) {
+        table_mtime_ = tm;
+        tdc::Tables t;
+        std::string err;
+        if (tdc::parse_tables(text, t, &err)) {
+          hook.set_tables(t);
+          table_loaded_ = true;
+          log_line(std::string("table.txt を読み込みました (左:") + (t.left.valid() ? "あり" : "なし") +
+                   " 右:" + (t.right.valid() ? "あり" : "なし") + ")");
+        } else {
+          log_line("table.txt を読めません: " + err);
+        }
+      } else if (tm == fs::file_time_type::min()) {
+        // ファイルが無い。消されたのなら、古いテーブルで補正し続けないようにやめる
+        table_mtime_ = tm;
+        if (table_loaded_) {
+          hook.set_tables(tdc::Tables{});
+          table_loaded_ = false;
+          log_line("table.txt が無くなったので、補正をやめて素通しにします");
+        } else if (first) {
+          log_line("table.txt がまだありません。補正は素通しです");
+        }
+      }
+      // ファイルはあるのに開けない(置き換えの最中など)ときは mtime を進めず、次の周期で読み直す
+    }
+
+    const fs::path ep = dir_ / "enabled.txt";
+    const auto em = mtime(ep);
+    if (first || em != enabled_mtime_) {
+      std::string text;
+      bool enabled = true;
+      const bool exists = em != fs::file_time_type::min();
+      const bool ok = read_file(ep, text);
+      if (exists && !ok) return;  // 開けなかった。次の周期で読み直す
+      enabled_mtime_ = em;
+      if (ok) {
+        for (char c : text) {
+          if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+          enabled = (c != '0');
+          break;
+        }
+      }
+      hook.set_enabled(enabled);
+      log_line(std::string("補正: ") + (enabled ? "オン" : "オフ"));
+    }
+  }
+
+  void report_stats() {
+    const auto s = tdc_hook::Hook::instance().stats();
+    log_line("稼働状況: create=" + std::to_string(s.creates) + " update=" + std::to_string(s.updates) +
+             " 補正した回数=" + std::to_string(s.corrected) + " 送り直した回数=" + std::to_string(s.resent) +
+             " スティック軸=" + std::to_string(s.tracked_sticks));
+    if (frame_ >= 90 * 60) {
+      const std::string w = tdc_hook::Hook::diagnose(s);
+      if (!w.empty()) log_line("警告: 1分たっても補正が効いていない可能性があります。" + w);
+    }
+  }
+
+  fs::path dir_;
+  bool table_loaded_ = false;
+  fs::file_time_type table_mtime_ = fs::file_time_type::min();
+  fs::file_time_type enabled_mtime_ = fs::file_time_type::min();
+  uint64_t frame_ = 0;
+};
+
+Provider g_provider;
+
+}  // namespace
+
+TDC_EXPORT void* HmdDriverFactory(const char* name, int* return_code) {
+  if (std::strcmp(name, vr::IServerTrackedDeviceProvider_Version) == 0) return &g_provider;
+  if (return_code) *return_code = vr::VRInitError_Init_InterfaceNotFound;
+  return nullptr;
+}

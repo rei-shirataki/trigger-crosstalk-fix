@@ -1,0 +1,48 @@
+name: build
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 設定画面を exe にする
+        shell: cmd
+        run: build_exe.bat
+
+      - name: ドライバーをビルドする
+        shell: pwsh
+        run: |
+          # タグを固定する。フックは IVRDriverInput の vtable の位置を決め打ちしているので、
+          # 最新版を取ると、要求するインターフェースの版と並びが知らないうちに変わりうる
+          git clone --depth 1 --branch v2.18.4 https://github.com/ValveSoftware/openvr.git "$env:RUNNER_TEMP\openvr"
+          cmake -S driver -B build -A x64 "-DOPENVR_HEADERS=$env:RUNNER_TEMP\openvr\headers"
+          cmake --build build --config Release
+
+      - name: 配布フォルダにまとめる
+        shell: pwsh
+        run: |
+          $out = "TriggerDriftComp"
+          New-Item -ItemType Directory -Force "$out\driver" | Out-Null
+          Copy-Item dist\TriggerDriftComp.exe $out
+          Copy-Item -Recurse build\package\triggerdriftcomp "$out\driver\"
+          # マルチ構成ジェネレーターは Release\ 以下に出す
+          if (Test-Path build\Release\driver_triggerdriftcomp.dll) {
+            New-Item -ItemType Directory -Force "$out\driver\triggerdriftcomp\bin\win64" | Out-Null
+            Copy-Item build\Release\driver_triggerdriftcomp.dll "$out\driver\triggerdriftcomp\bin\win64\"
+          }
+          Copy-Item dist_scripts\install.bat, dist_scripts\uninstall.bat, README.md $out
+          if (-not (Test-Path "$out\driver\triggerdriftcomp\bin\win64\driver_triggerdriftcomp.dll")) { throw "driver dll が見つかりません" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TriggerDriftComp
+          path: TriggerDriftComp

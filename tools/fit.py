@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""measure.py の記録(samples.csv)から、トリガー深さごとのずれ量テーブルを作る。
+
+  python fit.py --csv samples.csv --out table.txt
+
+phase=pull(スティックを離してトリガーを動かす)から、トリガー深さごとのスティック値の
+中央値を取り、トリガーがほぼ0のときの値を引いたものを「ずれ量」にする。
+トリガーが 1.0 に張り付いたあとの握り込み(軋み)の分は、テーブルとは別に、
+ずれの線に沿ったデッドゾーン(sat 行)として作る。
+phase=circle0/circle1 があれば、円を描いたときのずれが位置に依存していないかも確認する。
+"""
+import argparse
+import csv
+import math
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tdc_common import replace_file  # noqa: E402
+
+SAT = 0.9995       # これ以上は張り付き(compensate.hpp の kSatTrigger と同じ)
+SAT_MIN = 30       # 握り込みのデッドゾーンを作るのに要る張り付きサンプル数
+SAT_MARGIN_LO = 0.005
+# 記録より強く握り込んだ分は見えていないので、上側には少し多めに余裕を持たせる
+SAT_MARGIN_HI = 0.01
+SAT_BLEND = 0.25   # compensate.hpp の kSatBlend
+RIM_START = 0.5    # compensate.hpp の kRimStart
+REACH_BINS = 36
+
+
+def fit_sat(x, y, bx, by):
+    """張り付き中のサンプル (x,y) から握り込みのデッドゾーンを作る。
+    ずれは向きの決まった線の上を動くので、主成分の向き d に射影した範囲 [lo,hi] と、線の横ずれ qo を持つ"""
+    rx, ry = x - bx, y - by
+    m = np.array([rx.mean(), ry.mean()])
+    pts = np.stack([rx, ry], axis=1)
+    _, sv, vt = np.linalg.svd(pts - m, full_matrices=False)
+    spread = sv[0] / math.sqrt(len(pts))
+    if spread >= 0.003:
+        d = vt[0]
+    elif np.hypot(*m) >= 1e-6:
+        # 握り込みでほとんど動かないなら主成分の向きは雑音で決まってしまうので、平均のずれの向きを使う
+        d = m / np.hypot(*m)
+    else:
+        d = np.array([1.0, 0.0])
+    if d @ m < 0:
+        d = -d
+    n = np.array([-d[1], d[0]])
+    proj = pts @ d
+    z = {"dx": float(d[0]), "dy": float(d[1]), "c": float(bx * d[0] + by * d[1]),
+         "lo": float(np.percentile(proj, 1) - SAT_MARGIN_LO),
+         "hi": float(np.percentile(proj, 99) + SAT_MARGIN_HI),
+         "qo": float(np.median(pts @ n)), "mid": float(np.median(proj)), "samples": int(len(pts))}
+    z["reach"] = sat_reach(z, bx, by)
+    return z
+
+
+def sat_shift(z, p):
+    """線上の位置 p に対して引く量(compensate.hpp の sat_shift と同じ)"""
+    p = np.asarray(p, dtype=float)
+    lo, hi, mid = z["lo"], z["hi"], z["mid"]
+    below = lo + (mid - lo) * np.minimum(1.0, (lo - p) / SAT_BLEND)
+    above = hi + (mid - hi) * np.minimum(1.0, (p - hi) / SAT_BLEND)
+    return np.where(p < lo, below, np.where(p > hi, above, p))
+
+
+def sat_offset(z, x, y):
+    """デッドゾーンで引く量(外周の引き伸ばしの前)"""
+    s = sat_shift(z, x * z["dx"] + y * z["dy"] - z["c"])
+    return s * z["dx"] - z["qo"] * z["dy"], s * z["dy"] + z["qo"] * z["dx"]
+
+
+def stretch_rim(reach, x, y):
+    """外周の引き伸ばし(compensate.hpp の stretch_rim と同じ)"""
+    if reach is None or len(reach) < 4:
+        return x, y
+    reach = np.asarray(reach)
+    r = np.hypot(x, y)
+    a = np.mod(np.arctan2(y, x), 2 * math.pi)
+    pos = a / (2 * math.pi) * len(reach)
+    i = np.floor(pos).astype(int) % len(reach)
+    f = pos - np.floor(pos)
+    lim = reach[i] + (reach[(i + 1) % len(reach)] - reach[i]) * f
+    use = (r > RIM_START) & (lim < 1.0) & (lim > RIM_START)
+    r2 = np.where(use, np.minimum(1.0, RIM_START + (r - RIM_START) * (1 - RIM_START) / np.where(use, lim - RIM_START, 1)), r)
+    k = np.where(r > 0, r2 / np.where(r > 0, r, 1), 1.0)
+    return x * k, y * k
+
+
+def correct_sat(z, x, y):
+    """張り付き中の補正後の値(compensate.hpp の correct_xy と同じ。[-1,1] への丸めも含む)"""
+    sx, sy = sat_offset(z, x, y)
+    cx, cy = stretch_rim(z.get("reach"), x - sx, y - sy)
+    return np.clip(cx, -1, 1), np.clip(cy, -1, 1)
+
+
+def sat_reach(z, bx, by, rim_points=1440, levels=9):
+    """記録した範囲のどの強さで握り込んでも、各向きにどこまで届くか。
+    スティックを端(半径1)まで倒した点に握り込みのずれを足し、SteamVR と同じく半径1で頭打ちにしてから補正する。
+    向きごとの最大半径を握り込みの強さごとに求め、その最小を取る(一番届かない強さに合わせる)"""
+    phi = np.linspace(0, 2 * math.pi, rim_points, endpoint=False)
+    ux, uy = np.cos(phi), np.sin(phi)
+    d = np.array([z["dx"], z["dy"]])
+    n = np.array([-d[1], d[0]])
+    reach = np.full(REACH_BINS, np.inf)
+    for s in np.linspace(z["lo"], z["hi"], levels):
+        drift = s * d + z["qo"] * n
+        rx, ry = ux + bx + drift[0], uy + by + drift[1]
+        rr = np.hypot(rx, ry)
+        k = np.where(rr > 1, 1 / rr, 1.0)
+        rx, ry = rx * k, ry * k
+        sx, sy = sat_offset(z, rx, ry)
+        cx, cy = rx - sx, ry - sy
+        r = np.hypot(cx, cy)
+        b = (np.mod(np.arctan2(cy, cx), 2 * math.pi) / (2 * math.pi) * REACH_BINS).round().astype(int) % REACH_BINS
+        best = np.zeros(REACH_BINS)
+        np.maximum.at(best, b, r)
+        best[best == 0] = np.inf  # その向きに点が無い。他の強さに任せる
+        reach = np.minimum(reach, best)
+    if np.isinf(reach).any():
+        ok = ~np.isinf(reach)
+        idx = np.arange(REACH_BINS)
+        reach[~ok] = np.interp(idx[~ok], idx[ok], reach[ok], period=REACH_BINS)
+    return [float(min(1.0, v)) for v in reach]
+
+
+def load(path):
+    data = {}
+    if not os.path.exists(path):
+        return data
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            key = (r["hand"], r["phase"])
+            data.setdefault(key, []).append((float(r["trigger"]), float(r["x"]), float(r["y"])))
+    return {k: np.array(v) for k, v in data.items()}
+
+
+def fit_hand(a, bins):
+    """a: (N,3) = trigger,x,y。戻り値: off_x, off_y, 診断の辞書"""
+    trig, x, y = a[:, 0], a[:, 1], a[:, 2]
+    rest = trig < 0.03
+    if rest.sum() < 20:
+        raise ValueError("トリガーを離している区間のサンプルが足りません (trigger<0.03 が20点未満)")
+    bx, by = np.median(x[rest]), np.median(y[rest])
+
+    sat = trig >= SAT
+    zone = fit_sat(x[sat], y[sat], bx, by) if sat.sum() >= SAT_MIN else None
+    # 張り付きをデッドゾーンで扱うなら、最後の区間は張り付く手前の値で作る。
+    # 混ぜると握り込みの分まで入り、0.95〜0.99 あたりで引きすぎになる
+    use = ~sat if zone else np.ones(len(trig), dtype=bool)
+
+    centers = np.linspace(0.0, 1.0, bins)
+    half = 1.5 / (bins - 1)
+    ox = np.full(bins, np.nan)
+    oy = np.full(bins, np.nan)
+    count = np.zeros(bins, dtype=int)
+    for j, c in enumerate(centers):
+        m = (np.abs(trig - c) <= half) & use
+        count[j] = m.sum()
+        if m.sum() >= 5:
+            ox[j] = np.median(x[m]) - bx
+            oy[j] = np.median(y[m]) - by
+    filled = ~np.isnan(ox)
+    if filled.sum() < 4:
+        raise ValueError("トリガーを引いた範囲のサンプルが足りません。ゆっくり全域を動かして記録してください")
+    ox = np.interp(centers, centers[filled], ox[filled])
+    oy = np.interp(centers, centers[filled], oy[filled])
+
+    # 軽い平滑化(3点移動平均)。端と 0 点は保つ
+    def smooth(v):
+        s = v.copy()
+        s[1:-1] = (v[:-2] + v[1:-1] + v[2:]) / 3.0
+        s[0] = 0.0
+        return s
+    ox, oy = smooth(ox), smooth(oy)
+
+    before = np.hypot(x - bx, y - by)
+    cx = x - np.interp(trig, centers, ox) - bx
+    cy = y - np.interp(trig, centers, oy) - by
+    if zone:
+        qx, qy = correct_sat(zone, x[sat], y[sat])
+        cx[sat] = qx - bx
+        cy[sat] = qy - by
+    after = np.hypot(cx, cy)
+    diag = {
+        "baseline": (float(bx), float(by)),
+        "samples": int(len(a)),
+        "empty_bins": int((~filled).sum()),
+        "before_max": float(before.max()),
+        "before_rms": float(np.sqrt((before ** 2).mean())),
+        "after_max": float(after.max()),
+        "after_rms": float(np.sqrt((after ** 2).mean())),
+        "off_full": (float(ox[-1]), float(oy[-1])),
+        "sat": zone,
+    }
+    return ox, oy, diag
+
+
+def tilt_check(c0, c1, base, ox, oy, sectors=16, zone=None):
+    """円を描いたときの、トリガー0とトリガー全開の差が方向に依存するか。
+
+    トリガー深さのずれを引いたあとの円が、トリガー0 の円と重なれば、ずれは足し算だけで説明できる。
+    重ならなければ、倒し具合や方向でもずれ量が変わっている(=位置依存)。
+    方向ごとの平均半径で比べる。サンプルが取れた弧の範囲が記録ごとに違っても影響しにくいため。
+    戻り値: (最大差, 方向数, 許容幅)。張り付き中は握り込みの強さが分からないので、
+    デッドゾーンの中央の値を引き、範囲の半分を許容幅にする"""
+    centers = np.linspace(0.0, 1.0, len(ox))
+
+    def sector_radius(a, subtract_drift=False):
+        # 端で 1.0 に張り付いたサンプルは、ずれで押し出された分が失われていて補正では戻せない。
+        # 位置依存の判定には使わない
+        a = a[(np.abs(a[:, 1]) < 0.98) & (np.abs(a[:, 2]) < 0.98)]
+        x, y = a[:, 1] - base[0], a[:, 2] - base[1]
+        if subtract_drift:
+            # 先にずれを引いてから方向を分ける。引かないと区切りが動いて、足し算のずれでも差が出てしまう
+            # 円を描くときはスティック操作が線の範囲を大きく超えるので、sat_offset ではなく中央の値を引く
+            sx = np.interp(a[:, 0], centers, ox)
+            sy = np.interp(a[:, 0], centers, oy)
+            if zone:
+                st = a[:, 0] >= SAT
+                sx[st] = zone["mid"] * zone["dx"] - zone["qo"] * zone["dy"]
+                sy[st] = zone["mid"] * zone["dy"] + zone["qo"] * zone["dx"]
+            x, y = x - sx, y - sy
+        r = np.hypot(x, y)
+        ang = np.arctan2(y, x)
+        sec = ((ang + math.pi) / (2 * math.pi) * sectors).astype(int) % sectors
+        out = np.full(sectors, np.nan)
+        for i in range(sectors):
+            m = (sec == i) & (r > 0.6)
+            if m.sum() >= 5:
+                out[i] = r[m].mean()
+        return out
+
+    # 開始直後などトリガーが狙いの位置にない区間は使わない
+    c0 = c0[c0[:, 0] < 0.1]
+    c1 = c1[c1[:, 0] >= 0.9]
+    if len(c0) < 50 or len(c1) < 50:
+        return None
+    d = sector_radius(c1, subtract_drift=True) - sector_radius(c0)
+    ok = ~np.isnan(d)
+    if ok.sum() < sectors // 2:
+        return None
+    tol = (zone["hi"] - zone["lo"]) / 2 if zone else 0.0
+    return float(np.abs(d[ok]).max()), int(ok.sum()), float(tol)
+
+
+def process_hand(data, hand, bins=33):
+    """1つの手のテーブルを作る。戻り値: (off_x, off_y, 診断, 位置依存の確認結果)。
+    位置依存の確認結果は None(円の記録なし/足りない) か (最大差, 方向数)"""
+    a = data.get((hand, "pull"))
+    if a is None:
+        raise ValueError("pull の記録がありません")
+    ox, oy, d = fit_hand(a, bins)
+    c0, c1 = data.get((hand, "circle0")), data.get((hand, "circle1"))
+    tilt = None
+    if c0 is not None and c1 is not None:
+        tilt = tilt_check(c0, c1, d["baseline"], ox, oy, zone=d["sat"])
+    return ox, oy, d, tilt
+
+
+def tilt_ok(dev, tol=0.0):
+    """位置依存が小さいか。tol: 握り込みの強さが記録中に変わった分として許す幅(tilt_check の3つ目)"""
+    return dev < 0.03 + tol
+
+
+def tilt_verdict(dev, tol=0.0):
+    return ("位置依存は小さい。このテーブルで足ります" if tilt_ok(dev, tol) else
+            "位置依存あり。倒し具合でもずれ量が変わるので、補正は完全には効きません")
+
+
+def read_existing(path):
+    """既存の table.txt から hand ごとのテキストブロックを取り出す(別の手を上書きしないため)"""
+    blocks = {}
+    if not os.path.exists(path):
+        return blocks
+    cur = None
+    for line in open(path, encoding="utf-8"):
+        s = line.strip()
+        if s.startswith("hand "):
+            cur = s.split()[1]
+            blocks[cur] = []
+        if cur and s and not s.startswith("#"):
+            blocks[cur].append(line.rstrip("\n"))
+    return blocks
+
+
+def fmt_block(hand, ox, oy, zone=None):
+    n = len(ox)
+    out = [f"hand {hand}", f"bins {n}",
+           "off_x " + " ".join(f"{v:.5f}" for v in ox),
+           "off_y " + " ".join(f"{v:.5f}" for v in oy)]
+    if zone:
+        out.append("sat " + " ".join(f"{zone[k]:.5f}" for k in ("dx", "dy", "c", "lo", "hi", "qo", "mid")))
+        out.append("reach " + " ".join(f"{v:.4f}" for v in zone["reach"]))
+    return out
+
+
+def write_blocks(path, blocks):
+    lines = ["# triggerdriftcomp table v1 (fit.py で生成)"]
+    for hand in ("left", "right"):
+        if hand in blocks:
+            lines += blocks[hand]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    replace_file(tmp, path)  # ドライバーが書き途中を読まないよう、置き換えは一度に行う
+
+
+def apply_hand(csv_path, table_path, hand, bins=33):
+    """samples.csv から hand のテーブルを作り、table_path にその手の分だけ書く(他の手は保つ)"""
+    data = load(csv_path)
+    ox, oy, d, tilt = process_hand(data, hand, bins)
+    blocks = read_existing(table_path)
+    blocks[hand] = fmt_block(hand, ox, oy, d["sat"])
+    write_blocks(table_path, blocks)
+    return ox, oy, d, tilt
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--csv", default="samples.csv")
+    ap.add_argument("--out", default="table.txt")
+    ap.add_argument("--bins", type=int, default=33)
+    args = ap.parse_args()
+
+    data = load(args.csv)
+    hands = sorted({h for h, _ in data})
+    if not hands:
+        sys.exit("samples.csv が空か、見つかりません")
+
+    blocks = read_existing(args.out)
+    for hand in hands:
+        try:
+            ox, oy, d, tilt = process_hand(data, hand, args.bins)
+        except ValueError as e:
+            print(f"[{hand}] {e}")
+            continue
+        print(f"[{hand}] {d['samples']} サンプル")
+        print(f"  静止時の中心: x={d['baseline'][0]:+.4f} y={d['baseline'][1]:+.4f} (これは補正しません)")
+        print(f"  トリガー全開(張り付く手前)のずれ量: x={d['off_full'][0]:+.4f} y={d['off_full'][1]:+.4f}")
+        z = d["sat"]
+        if z:
+            print(f"  握り込みのデッドゾーン: 向き=({z['dx']:+.3f},{z['dy']:+.3f}) 範囲 {z['lo']:.4f}〜{z['hi']:.4f}"
+                  f" 中央値 {z['mid']:.4f} 横ずれ {z['qo']:+.4f} ({z['samples']} サンプル)")
+            print(f"  一番強く握り込んだときに届く範囲: 最小 {min(z['reach']):.3f}(これが 1.0 になるよう外周を引き伸ばします)")
+        else:
+            print(f"  張り付き(トリガー1.0)のサンプルが {SAT_MIN} 未満のため、握り込みのデッドゾーンは作りません")
+        print(f"  ずれの大きさ  補正前 max={d['before_max']:.4f} rms={d['before_rms']:.4f}"
+              f"  → 補正後 max={d['after_max']:.4f} rms={d['after_rms']:.4f}")
+        if d["empty_bins"]:
+            print(f"  注意: サンプルが無い区間が {d['empty_bins']} 点あり補間しました")
+        if (hand, "circle0") in data and (hand, "circle1") in data:
+            if tilt is None:
+                print("  円の記録が足りず、位置依存の確認はできませんでした")
+            else:
+                print(f"  位置依存の確認: 方向ごとのずれ量の差 max={tilt[0]:.4f} ({tilt[1]}方向) → {tilt_verdict(tilt[0], tilt[2])}")
+        blocks[hand] = fmt_block(hand, ox, oy, d["sat"])
+
+    write_blocks(args.out, blocks)
+    print(f"{args.out} を書きました")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""tools/tdc_common.py のテスト: 録画中の補正の一時停止と復帰、共有メモリの seqlock 読み取り。"""
+import os
+import shutil
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+import tdc_common as tc  # noqa: E402
+
+fails = 0
+
+
+def check(cond, msg):
+    global fails
+    print(("ok: " if cond else "NG: ") + msg)
+    if not cond:
+        fails += 1
+
+
+cfg = Path(tempfile.mkdtemp(prefix="tdc_common_"))
+try:
+    # 補正の一時停止と復帰
+    check(tc.get_enabled(cfg), "enabled.txt が無ければオン")
+    check(tc.pause_enabled(cfg) and not tc.get_enabled(cfg) and tc.restore_marker_path(cfg).exists(),
+          "オンのときに止めると、オフになり目印が残る")
+    check(tc.resume_enabled(cfg) and tc.get_enabled(cfg) and not tc.restore_marker_path(cfg).exists(),
+          "目印があれば戻すとオンになり、目印は消える")
+    check(not tc.resume_enabled(cfg), "目印が無ければ戻す処理は何もしない")
+
+    tc.set_enabled(False, cfg)
+    check(not tc.pause_enabled(cfg) and not tc.restore_marker_path(cfg).exists(),
+          "もともとオフなら止めたことにしない(録画後に勝手にオンにしない)")
+    tc.set_enabled(True, cfg)
+
+    tc.pause_enabled(cfg)
+    tc.cancel_resume(cfg)  # 録画中に利用者がオフを選んだ
+    tc.set_enabled(False, cfg)
+    check(not tc.resume_enabled(cfg) and not tc.get_enabled(cfg), "録画中に利用者が切り替えたら、録画の終わりに上書きしない")
+
+    # 共有メモリの読み取り(Windows のみ)。ドライバーの代わりに同じ名前の領域へ書く
+    if os.name == "nt":
+        import mmap
+        tc.RAW_SHM_NAME = "TriggerDriftComp_Raw_test_%d" % os.getpid()
+        shm = tc.RawShm()
+        writer = mmap.mmap(-1, struct.calcsize(tc.RAW_FMT), tagname=tc.RAW_SHM_NAME)
+        now = shm.tick()
+        hsize = struct.calcsize(tc.RAW_HAND_FMT)
+        off = struct.calcsize(tc.RAW_HEAD_FMT)
+
+        def put(version, seq, tick, hand=0, vals=(0.1, -0.2, 0.9)):
+            struct.pack_into(tc.RAW_HEAD_FMT, writer, 0, tc.RAW_MAGIC, version)
+            struct.pack_into(tc.RAW_HAND_FMT, writer, off + hsize * hand, *vals, seq, tick)
+
+        check(shm.get("left") is None, "目印が無ければ読まない")
+        put(2, 4, now)
+        v = shm.get("left")
+        check(v is not None and abs(v[0] - 0.1) < 1e-6 and abs(v[1] + 0.2) < 1e-6 and abs(v[2] - 0.9) < 1e-6,
+              "書き終わり(偶数の seq)なら x, y, トリガーを読める")
+        put(2, 5, now)
+        check(shm.get("left") is None, "書き込み中(奇数の seq)の値は使わない")
+        put(1, 5, now)
+        check(shm.get("left") is not None, "古いドライバー(version 1)は seq を見ずに読む")
+        put(2, 6, now - 10_000)
+        check(shm.get("left") is None, "古い値(500ms より前)は使わない")
+        put(2, 8, now, hand=1, vals=(0.3, 0.4, 0.0))
+        v = shm.get("right")
+        check(v is not None and abs(v[0] - 0.3) < 1e-6, "右手は2つ目の領域から読む")
+        writer.close()
+    else:
+        print("skip: 共有メモリのテストは Windows のみ")
+finally:
+    shutil.rmtree(cfg, ignore_errors=True)
+
+print("ALL PASSED" if not fails else f"FAILED ({fails})")
+sys.exit(1 if fails else 0)

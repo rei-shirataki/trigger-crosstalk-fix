@@ -1,0 +1,147 @@
+"""ui_server.py / measure.py / fit.py が共有する、設定フォルダ・補正オン/オフ・ドライバーの生の値の読み取り。
+
+import しただけでは何も書かない(設定フォルダは config_dir() を呼んだときに作る)。
+"""
+import os
+import struct
+import time
+from pathlib import Path
+
+HANDS = ("left", "right")
+
+
+def config_dir():
+    d = os.environ.get("TDC_DIR")
+    if not d:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        d = str(Path(base) / "TriggerDriftComp")
+    p = Path(d)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def replace_file(src, dst, tries=20):
+    """os.replace を、少し待って何度か試す。
+    Windows では、ドライバーがちょうど読んでいる最中のファイルは置き換えられず PermissionError になる
+    (ドライバーの読み取りは一瞬なので、待てば通る)"""
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
+def write_text_atomic(path, text):
+    """一時ファイルに書いてから置き換える。ドライバーが書き途中を読まないようにするため"""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    replace_file(tmp, path)
+
+
+# ---------- 補正のオン/オフ (enabled.txt) ----------
+def enabled_path(cfg=None):
+    return Path(cfg or config_dir()) / "enabled.txt"
+
+
+def restore_marker_path(cfg=None):
+    """録画のために補正を一時オフにしている間だけ置く目印。
+    中身のある間にプロセスが落ちても、次に起動したときに補正をオンに戻せる"""
+    return Path(cfg or config_dir()) / "enabled.restore"
+
+
+def get_enabled(cfg=None):
+    try:
+        s = enabled_path(cfg).read_text().strip()
+        return not (s and s[0] == "0")
+    except FileNotFoundError:
+        return True
+
+
+def set_enabled(v, cfg=None):
+    write_text_atomic(enabled_path(cfg), "1\n" if v else "0\n")
+
+
+def pause_enabled(cfg=None):
+    """録画中だけ補正をオフにする。オンだったときだけ目印を置き、オフにしたかを返す"""
+    if not get_enabled(cfg):
+        return False
+    restore_marker_path(cfg).write_text("1\n")
+    set_enabled(False, cfg)
+    return True
+
+
+def resume_enabled(cfg=None):
+    """pause_enabled で止めた補正を戻す。目印が無ければ(録画中に利用者が切り替えた など)何もしない"""
+    m = restore_marker_path(cfg)
+    if not m.exists():
+        return False
+    set_enabled(True, cfg)
+    m.unlink(missing_ok=True)
+    return True
+
+
+def cancel_resume(cfg=None):
+    """利用者が自分でオン/オフを切り替えたときは、録画の終わりに上書きしない"""
+    restore_marker_path(cfg).unlink(missing_ok=True)
+
+
+# ---------- ドライバーが受け取った生の値(共有メモリ) ----------
+# driver/src/hook.hpp の RawShared と同じ配置
+RAW_SHM_NAME = "TriggerDriftComp_Raw"
+RAW_HEAD_FMT = "<II"
+RAW_HAND_FMT = "<fffIQ"
+RAW_FMT = RAW_HEAD_FMT + RAW_HAND_FMT[1:] * 2
+RAW_MAGIC = 0x52434454
+RAW_SEQLOCK_VERSION = 2  # これ以上のドライバーは seq を奇数=書き込み中、偶数=書き終わり として使う
+RAW_FRESH_MS = 500  # これより古い値は使わない(SteamVR が止まった、コントローラーが寝た など)
+
+
+class RawShm:
+    """SteamVR から読める値はドライバーが補正したあとの値なので、補正前の値はドライバーから直接もらう"""
+
+    def __init__(self):
+        self.mm = None
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            import mmap
+            # ドライバーより先に開いても、同じ名前なので後からドライバーが同じ領域に書く
+            self.mm = mmap.mmap(-1, struct.calcsize(RAW_FMT), tagname=RAW_SHM_NAME)
+            self.tick = ctypes.windll.kernel32.GetTickCount64
+            self.tick.restype = ctypes.c_uint64
+        except Exception:
+            self.mm = None
+
+    def _read_hand(self, off, seqlock):
+        size = struct.calcsize(RAW_HAND_FMT)
+        seq_off = off + 12
+        for _ in range(8):
+            if seqlock:
+                s1 = struct.unpack_from("<I", self.mm, seq_off)[0]
+                if s1 & 1:  # 書き込み中
+                    continue
+            v = struct.unpack(RAW_HAND_FMT, self.mm[off:off + size])
+            if not seqlock or struct.unpack_from("<I", self.mm, seq_off)[0] == s1 == v[3]:
+                return v
+        return None  # 書き込みとぶつかり続けた。次の周期で読み直せばよい
+
+    def get(self, hand):
+        """(raw_x, raw_y, trigger) か None"""
+        if self.mm is None:
+            return None
+        magic, version = struct.unpack_from(RAW_HEAD_FMT, self.mm, 0)
+        if magic != RAW_MAGIC:
+            return None
+        off = struct.calcsize(RAW_HEAD_FMT) + struct.calcsize(RAW_HAND_FMT) * HANDS.index(hand)
+        v = self._read_hand(off, version >= RAW_SEQLOCK_VERSION)
+        if v is None:
+            return None
+        rx, ry, trig, _seq, tick = v
+        if tick == 0 or self.tick() - tick > RAW_FRESH_MS:
+            return None
+        return rx, ry, trig

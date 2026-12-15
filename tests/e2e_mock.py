@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""ui_server.py を --mock で起動し、HTTP API だけで 録画 → 適用 → 補正の確認 までを通す。
+実機・SteamVR なしで、サーバー・フィット・テーブル書き込み・(擬似)ドライバーの流れを確認できる。"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PORT = 8791
+BASE = f"http://127.0.0.1:{PORT}"
+fails = 0
+
+
+def check(cond, msg):
+    global fails
+    print(("ok: " if cond else "NG: ") + msg)
+    if not cond:
+        fails += 1
+
+
+def get(path):
+    with urllib.request.urlopen(BASE + path, timeout=5) as r:
+        return json.load(r)
+
+
+def post(path, body, headers=None):
+    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+
+
+def record(hand, phase, seconds):
+    code, r = post("/api/record", {"hand": hand, "phase": phase, "seconds": seconds})
+    assert code == 200, r
+    while True:
+        time.sleep(0.3)
+        s = get("/api/record/status")
+        if not s["recording"]:
+            return s
+
+
+tmp = tempfile.mkdtemp(prefix="tdc_e2e_")
+drv = Path(tmp) / "pkg" / "triggerdriftcomp"
+drv.mkdir(parents=True)
+(drv / "driver.vrdrivermanifest").write_text("{}")
+# Windows では DLL まであるかも確かめるので、中身の無いものを置く
+(drv / "bin" / "win64").mkdir(parents=True)
+(drv / "bin" / "win64" / "driver_triggerdriftcomp.dll").write_bytes(b"")
+# 前回、録画中に落ちて補正が止まったままになっている状態から始める
+(Path(tmp) / "enabled.txt").write_text("0\n")
+(Path(tmp) / "enabled.restore").write_text("1\n")
+paths = Path(tmp) / "openvr" / "openvrpaths.vrpath"   # 最初は無い(SteamVR 未起動の状態)
+env = {**os.environ, "TDC_DIR": tmp, "TDC_DRIVER_DIR": str(drv), "TDC_OPENVR_PATHS": str(paths)}
+srv = subprocess.Popen([sys.executable, "-I", str(ROOT / "tools" / "ui_server.py"), "--mock", "--no-browser",
+                        "--port", str(PORT)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+try:
+    for _ in range(50):
+        try:
+            get("/api/status")
+            break
+        except Exception:
+            time.sleep(0.1)
+    else:
+        raise SystemExit("サーバーが起動しません: " + srv.stderr.read().decode())
+
+    st = get("/api/status")
+    check(st["enabled"] and not (Path(tmp) / "enabled.restore").exists(),
+          "前回の録画中に止まったままの補正は、起動時にオンへ戻す")
+    check(st["enabled"] and st["hands"]["left"]["steps"] == [False] * 3, "起動直後: オン・未測定")
+    html = urllib.request.urlopen(BASE + "/").read().decode()
+    check("const LIVE = true" in html and "TriggerDriftComp" in html, "画面(app.html)が配信される")
+
+    # ドライバー登録(SteamVR の openvrpaths.vrpath を使う。実物の代わりに一時ファイル)
+    d = st["driver"]
+    check(d["dir_found"] and not d["registered"] and not d["paths_file"],
+          "ドライバー: 見つかるが未登録。openvrpaths.vrpath はまだ無い")
+    code, r = post("/api/driver/register", {})
+    check(code == 409 and "SteamVR" in r["error"], "設定ファイルが無い(SteamVR 未起動)と登録は 409 で理由を返す")
+    paths.parent.mkdir(parents=True)
+    paths.write_text(json.dumps({"config": ["C:/x"], "external_drivers": ["C:/other"], "runtime": []}))
+    code, r = post("/api/driver/register", {})
+    check(code == 200 and r["registered"] and r["method"] == "json", "登録できる(vrpathreg が無ければ JSON を直接書く)")
+    data = json.loads(paths.read_text())
+    check(str(drv.resolve()) in data["external_drivers"] and "C:/other" in data["external_drivers"]
+          and data["config"] == ["C:/x"], "既存の登録と他の項目を壊さない")
+    check((paths.parent / "openvrpaths.vrpath.bak").exists(), "書き換え前のバックアップを残す")
+    check(get("/api/status")["driver"]["registered"], "登録済みと判定される")
+    code, r = post("/api/driver/register", {})
+    check(code == 200 and r.get("already") and len(json.loads(paths.read_text())["external_drivers"]) == 2,
+          "もう一度登録しても二重に増えない")
+
+    # セキュリティ: 別オリジン・別Host・JSON以外の POST は拒否
+    code, _ = post("/api/enabled", {"enabled": False}, {"Origin": "http://evil.example"})
+    check(code == 403, "別オリジンからの POST は 403")
+    req = urllib.request.Request(BASE + "/api/enabled", data=b"{}", method="POST",
+                                 headers={"Content-Type": "text/plain"})
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        code = 200
+    except urllib.error.HTTPError as e:
+        code = e.code
+    check(code == 415, "JSON 以外の POST は 415")
+    req = urllib.request.Request(BASE + "/api/status", headers={"Host": "evil.example"})
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        code = 200
+    except urllib.error.HTTPError as e:
+        code = e.code
+    check(code == 403, "Host が違うと 403 (DNS rebinding 対策)")
+
+    # 録画中は補正がオフになり、終われば元に戻る
+    code, _ = post("/api/record", {"hand": "left", "phase": "pull", "seconds": 8})
+    time.sleep(0.5)
+    check(get("/api/status")["enabled"] and not (Path(tmp) / "enabled.restore").exists(),
+          "ドライバーから生の値が来ていれば、録画中も補正は止めない")
+    code, r = post("/api/record", {"hand": "left", "phase": "pull", "seconds": 8})
+    check(code == 409, "録画中の二重開始は 409")
+    while get("/api/record/status")["recording"]:
+        time.sleep(0.3)
+    s = get("/api/record/status")
+    check(s["ok"], "pull の録画が成功: " + s["message"])
+    check(get("/api/status")["enabled"], "録画が終わっても補正はオンのまま")
+
+    for phase in ("circle0", "circle1"):
+        s = record("left", phase, 8)
+        check(s["ok"], f"{phase} の録画が成功: {s['message']}")
+
+    st = get("/api/status")["hands"]["left"]
+    check(st["steps"] == [True, True, True], "3ステップとも記録済み")
+    check(len(st["off_x"]) == 33 and not st["applied"], "プレビューのテーブルがあり、まだ未適用")
+    check(abs(st["off_x"][-1] - 0.10) < 0.02 and abs(st["off_y"][-1] + 0.06) < 0.02,
+          f"トリガー全開のずれ量を推定できた (x={st['off_x'][-1]:+.3f}, y={st['off_y'][-1]:+.3f}; 真値 +0.100/-0.060)")
+
+    # 適用前: 擬似ドライバーは素通しなので、トリガー全開付近でスティックがずれて見える
+    # (録画していない待機中の擬似コントローラーはスティックを動かさない)
+    def worst_idle_drift(seconds):
+        w = 0.0
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            s = get("/api/live?hand=left")
+            w = max(w, (s["x"] ** 2 + s["y"] ** 2) ** 0.5)
+            time.sleep(0.05)
+        return w
+    before = worst_idle_drift(8.5)
+    check(before > 0.08, f"適用前は待機中でもスティックがずれる (最大 {before:.3f})")
+
+    code, r = post("/api/apply", {"hand": "left"})
+    check(code == 200 and r["after_max"] < r["before_max"] * 0.2,
+          f"適用: ずれ {r['before_max']:.3f} → {r['after_max']:.3f}")
+    check(r["tilt"] and r["tilt"]["dev"] < 0.03, "位置依存の確認が通る")
+    check(get("/api/status")["hands"]["left"]["applied"], "テーブルが適用済みになる")
+
+    time.sleep(0.5)  # 擬似ドライバーが table.txt を読み直すのを待つ(実機のドライバーも最大1秒かかる)
+    after = worst_idle_drift(8.5)
+    check(after < 0.03, f"適用後は待機中のずれがほぼ消える (最大 {after:.3f}、適用前 {before:.3f})")
+
+    post("/api/enabled", {"enabled": False})
+    off = worst_idle_drift(8.5)
+    check(off > 0.08, f"補正オフにするとまたずれる (最大 {off:.3f})")
+    post("/api/enabled", {"enabled": True})
+
+    # C++ の補正コアが、作られたテーブルを読める
+    tbl = Path(tmp) / "table.txt"
+    exe = os.environ.get("TDC_TEST_COMPENSATE")  # ビルドした test_compensate の場所(無ければ飛ばす)
+    if exe and os.path.exists(exe):
+        out = subprocess.run([exe, str(tbl)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        check("ok: fit.py の出力を parse できる" in out.stdout, "C++ コアで table.txt を読めた")
+    else:
+        print("skip: TDC_TEST_COMPENSATE が無いので C++ コアでの読み込みは確かめない")
+
+    # 右手は別: まだ何も無い
+    check(get("/api/status")["hands"]["right"]["steps"] == [False] * 3, "右手は未測定のまま")
+    post("/api/reset", {"hand": "left"})
+    check(get("/api/status")["hands"]["left"]["steps"] == [False] * 3, "リセットで測定データが消える")
+    check(get("/api/status")["hands"]["left"]["applied"], "リセットしても適用済みテーブルは残る")
+finally:
+    srv.terminate()
+    srv.wait(timeout=5)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print("ALL PASSED" if not fails else f"FAILED ({fails})")
+sys.exit(1 if fails else 0)

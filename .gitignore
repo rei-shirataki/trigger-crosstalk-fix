@@ -1,0 +1,9 @@
+# ビルド成果物(CMake / PyInstaller)
+build/
+dist/
+TriggerDriftComp/
+*.spec
+
+# Python
+__pycache__/
+*.pyc

@@ -1,0 +1,132 @@
+# TriggerDriftComp
+
+Quest 3 コントローラーのスティックを TMR に交換したとき、トリガーを引くたびにマグネットの影響でスティックが動いてしまう問題を、
+**トリガーの深さに応じて SteamVR に入る入力値を引き算する**ことで補正するツールです(PC VR 専用)。
+
+```
+補正後のスティック値 = 生のスティック値 − ずれ量(トリガーの深さ)
+```
+
+## 構成
+
+| 場所 | 役割 | 動くとき |
+|---|---|---|
+| `driver/` | SteamVR ドライバー(C++)。`IVRDriverInput` をフックして補正する | **プレイ中ずっと**(vrserver の中。メモリは数MB) |
+| `tools/ui_server.py` + `ui/app.html` | 設定画面(測定・グラフ・保存と適用)。画面は Juice-1 のデザイン | 測定し直すときだけ |
+| `tools/fit.py` | 記録からトリガー深さごとのずれ量テーブルを作る | 同上 |
+| `tools/measure.py` | 画面を使わないコマンドライン版の測定 | 同上 |
+| `tools/tdc_common.py` | 上の3つが共有する処理(設定フォルダ、補正のオン/オフ、ドライバーの生の値の読み取り) | 同上 |
+| `core/compensate.hpp` | テーブルの読み込みと補間(依存なし) | ドライバーに組み込み |
+
+設定フォルダ `%LOCALAPPDATA%\TriggerDriftComp\` に `samples.csv` `table.txt` `enabled.txt` を置きます。
+ドライバーは `table.txt` と `enabled.txt` を約1秒ごとに読み直すので、**適用に SteamVR の再起動は要りません**。
+
+## 使い方(Windows)
+
+### 最短: GitHub Actions でビルドした exe 版
+
+設定画面は `TriggerDriftComp.exe`(Python なしで動く単一ファイル)にできます。ドライバーは SteamVR が読み込む DLL なので exe にはならず、
+exe と一緒に配布フォルダへまとめます。このフォルダごと GitHub にプッシュして、次のどちらかで `.github/workflows/build.yml` を動かします。
+
+- Actions タブの `build` を `Run workflow` で実行する
+- `v1.0.0` のようなタグをプッシュする
+
+できあがる `TriggerDriftComp` フォルダ(Artifacts からダウンロード)の中身:
+
+```
+TriggerDriftComp.exe      設定画面(ダブルクリックで専用ウィンドウが開く)
+install.bat / uninstall.bat   ドライバーの登録 / 登録解除(手動で使いたいとき用)
+driver\triggerdriftcomp\   ドライバー本体
+```
+
+1. `TriggerDriftComp.exe` を開きます。ドライバーが未登録なら、画面に「ドライバーを登録します」のポップアップが出るので「登録する」を押します(登録は最初の1回だけ)。
+   - 登録済みかどうかは SteamVR の設定ファイル `openvrpaths.vrpath` を見て判断します。SteamVR を一度も起動していないと、このファイルが無いので、先に SteamVR を起動してください。
+   - 「あとで」で閉じても、画面上部の「ドライバー未登録」を押せば再表示できます。
+   - 登録は SteamVR 付属の `vrpathreg.exe` で行い、使えないときは `openvrpaths.vrpath` を直接書き換えます(書き換え前に `.bak` を残します)。
+2. SteamVR を(起動中なら一度終了して)起動し直します
+3. 下の「2. 測定して適用する」の手順で測定します
+
+ポップアップを使わず手動で登録したいときは、SteamVR を終了して `install.bat` を実行してください(解除は `uninstall.bat`)。
+
+Actions を使わず手元で作るなら、Python 3.10 以上の PC で `build_exe.bat` を実行すると `dist\TriggerDriftComp.exe` ができます(ドライバーは下の手順 1)。
+exe は約30MBです(numpy を含むため)。設定画面は専用ウィンドウ(Windows 標準の Edge WebView2)で開き、ウィンドウを閉じると終了します。
+Windows がダークモードなら、画面も暗い配色になります。コンソールは開きません。起動時のメッセージやエラーは設定フォルダの `ui.log` に書かれます。
+WebView2 が使えない PC ではブラウザで開き、終了用の小さなダイアログが出ます(OK で終了)。
+
+### 1. ドライバーを自分でビルドして入れる
+
+```
+git clone --depth 1 --branch v2.18.4 https://github.com/ValveSoftware/openvr.git
+cmake -S driver -B build -A x64 -DOPENVR_HEADERS=C:\path\to\openvr\headers
+cmake --build build --config Release
+```
+
+`build\package\triggerdriftcomp\` ができます(`driver.vrdrivermanifest` と `bin\win64\driver_triggerdriftcomp.dll`)。
+このフォルダを SteamVR に登録します。
+
+```
+"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrpathreg.exe" adddriver C:\...\build\package\triggerdriftcomp
+```
+
+SteamVR を再起動します。**DriftFix など、入力に介入する他のツールとは同時に使わないでください。**
+
+### 2. 測定して適用する
+
+```
+pip install openvr numpy pywebview
+python tools\ui_server.py
+```
+
+(exe 版なら `TriggerDriftComp.exe` を開くだけです。)設定画面のウィンドウが開きます。ブラウザで開きたいときは `--browser` を付けます(`http://127.0.0.1:8765/`。使用中なら空いているポート)。左右を選び、手順1〜3を順に録画して、「テーブルを保存して適用」を押します。
+
+1. スティックを離したまま、トリガーを最後までゆっくり何度か引く。引き切ったら、強弱をつけて握り込む(このデータでテーブルを作ります)
+   - トリガーの値は引き切ると 1.0 で止まりますが、そこから握り込むとコントローラーがたわんで、ずれがさらに増えます。
+     この分はトリガーの値では区別できないので、握り込みで動いた範囲を記録し、トリガーが 1.0 の間だけ
+     その線に沿った細長いデッドゾーンで消します(テーブルの `sat` 行)。範囲を超えて倒した分は、そのまま操作として通ります
+2. トリガーを離して、スティックを端まで倒して円を描く
+3. トリガーを引いたまま、スティックを端まで倒して円を描く(2と3は、ずれが倒し具合に依存していないかの確認用)
+
+録画では、ドライバーが受け取った補正前の値を記録します(SteamVR から読める値は補正後なので使いません)。
+そのため録画中も補正はかかったままです。古いドライバーなどで補正前の値が届かないときだけ、録画中に補正をオフにして、終われば戻します。
+録画中に画面を閉じるなどしてオフのまま残っても、次に設定画面(または `measure.py`)を起動したときにオンへ戻します。
+`measure.py` も同じ扱いで、同じ手・同じ手順の古い記録は置き換えます。
+
+### 3. うまくいっているか確認する
+
+SteamVR のログ `C:\Program Files (x86)\Steam\logs\vrserver.txt` で `[TriggerDriftComp]` を探します。
+
+- `component /input/joystick/x ... <- 補正に使う` が出ていれば、フックは入力を捕まえています
+- 約30秒ごとに `稼働状況: create=... update=... 補正した回数=... 送り直した回数=...` が出ます
+  - 「送り直した回数」は、スティックより後にトリガーが届いたため、新しいトリガー値で補正し直したスティックの値を送り直した回数です。
+    トリガーを動かすたびに増えるのが正常です(0 のままなら、届く順番がもともと揃っています)
+- 1分たっても補正が効いていないと見られるときは `警告` が出ます(下の「未検証」を参照)
+  - `update=0`: フックが一度も呼ばれていない
+  - `スティック軸=0`: 入力は届いているが、スティックの部品を捕まえていない(フックより前に部品が作られた可能性)
+- `table.txt` を消すと、約1秒後に補正をやめて素通しになります
+
+## テスト(Linux と Windows(MSVC)で実施済み)
+
+```
+g++ -std=c++17 -isystem <openvr/headers> -o test_hook tests/test_hook.cpp && ./test_hook      # フック本体
+g++ -std=c++17 -o test_compensate tests/test_compensate.cpp && ./test_compensate table.txt    # 補正コア
+python3 tests/gen_synth.py synth.csv && python3 tools/fit.py --csv synth.csv --out table.txt   # フィット
+python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り
+TDC_TEST_COMPENSATE=./test_compensate python3 tests/e2e_mock.py                                # 擬似コントローラーで 録画→適用→補正 を通す
+python3 tools/ui_server.py --mock                                                              # 実機なしで画面を試す(--browser でブラウザ、--no-browser で画面なし)
+```
+
+MSVC では `cl /std:c++17 /utf-8 /EHsc /DNOMINMAX /I<openvr/headers> tests\test_hook.cpp` のようにビルドします。
+
+## 実機で未検証のこと(最初に確認してください)
+
+実機の Quest 3 と Windows の SteamVR では動かしていません。
+
+1. **vtable フックが Oculus ドライバーの入力に届くか。** 偽の `IVRDriverInput` では通っていますが、本物の vrserver が、各ドライバーに同じ vtable の実装を渡しているかは確認できていません。届かない場合は、ログに警告が出ます。
+2. **`measure.py` / `ui_server.py` が読む軸の割り当て。** 既定は スティック=軸0、トリガー=軸1 の想定です。違うときは `python tools\measure.py --probe` で確認し、`--stick-axis` / `--trigger-axis` で直します。
+3. **Windows 用 exe と配布手順。** ドライバーは Linux(g++)と Windows(MSVC 2022 x64)でビルドし、偽の `IVRDriverInput` でのフックと共有メモリのテストが通っています(本物の vrserver では未確認)。exe は、同じ PyInstaller の指定で Linux 用バイナリを作り、`--mock` で画面と API が返ることまで確認しましたが、Windows 版のビルド(`build_exe.bat`、Actions、`install.bat`)は動かしていません。
+
+## 補正できないもの
+
+- **静止時の中心のずれ**(トリガーを引かなくても出るずれ)は補正しません。必要なら別のツール(DriftFix の中央補正など)を併用できますが、上の注意の通り同時には使えません。
+- **倒し具合によってずれ量が変わる場合**、1次元のテーブルでは足りません。手順2・3の記録があれば、適用時にそう警告します。
+- **端で 1.0 に張り付いた分**は、ずれで押し出されて値が失われているため戻せません。

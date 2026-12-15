@@ -1,0 +1,1559 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TriggerDriftComp — Quest 3 スティックドリフト補正ツール</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    /* Grounds */
+    --bg-page: #fdfbfe;
+    --bg-surface: #ffffff;
+    --bg-card: #fcfefd;
+    --bg-subtle: #f7f7f8;
+    --bg-control: #f3f3f4;
+
+    /* Ink */
+    --ink-primary: #080808;
+    --ink-secondary: #6e6e73;
+    --ink-muted: #969696;
+    --ink-footer: #9ca3af;
+
+    /* Buttons */
+    --btn-primary-bg: #050505;
+    --btn-primary-hover: #202023;
+    --btn-primary-ink: #ffffff;
+    --btn-secondary-bg: #f6f6f6;
+    --btn-secondary-ink: #111111;
+
+    /* Dark Calibration Window */
+    --win-face: #171719;
+    --win-toolbar: #202023;
+    --win-tab: #25252a;
+    --win-well: #2a2a2e;
+    --win-track: #3a3a3e;
+    --win-slider: #4a4a4e;
+    --win-badge: #121214;
+    --win-text: #e2e2e6;
+    --win-sub: #6b6b70;
+    --win-caption: #7a7a80;
+    --win-badge-ink: #a0a0a4;
+
+    /* Indicators & Brand */
+    --accent-violet: #6b21e8;
+    --accent-pink: #ec4899;
+    --ind-green: #34d399;
+    --ind-teal: #2dd4bf;
+    --ind-mint: #6ee7b7;
+    --ind-amber: #f59e0b;
+    --ind-red: #ef4444;
+    --ind-red-halo: #7f1d1d;
+
+    /* Lines & Shadows */
+    --border-light: #eeeeee;
+    --border-mid: #e5e5e5;
+    --border-dark: #dddddd;
+    --shadow-panel: 0 24px 64px rgba(0, 0, 0, 0.04);
+    --shadow-win: 0 20px 50px rgba(0, 0, 0, 0.18);
+
+    /* Radii */
+    --r-panel: 24px;
+    --r-card: 18px;
+    --r-win: 14px;
+    --r-btn: 10px;
+    --r-well: 8px;
+    --r-sm: 6px;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    font-family: 'Inter', 'Noto Sans JP', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: var(--bg-page);
+    color: var(--ink-primary);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 24px 20px 32px;
+  }
+
+  /* App Window Shell */
+  .app-shell {
+    width: 100%;
+    max-width: 1120px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-light);
+    border-radius: var(--r-panel);
+    box-shadow: var(--shadow-panel);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Top Application Bar */
+  .app-header {
+    height: 64px;
+    padding: 0 24px;
+    border-bottom: 1px solid var(--border-light);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    background: var(--bg-surface);
+  }
+
+  .brand-group {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .wordmark {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 18px;
+    line-height: 22px;
+    font-weight: 700;
+    letter-spacing: -0.4px;
+    color: var(--ink-primary);
+    user-select: none;
+  }
+
+  .wordmark svg {
+    width: 7px;
+    height: 16px;
+    flex-shrink: 0;
+  }
+
+  .steam-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-light);
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ind-green);
+  }
+
+  /* Hand Switcher */
+  .hand-switch {
+    display: inline-flex;
+    background: var(--bg-control);
+    border: 1px solid var(--border-light);
+    border-radius: var(--r-btn);
+    padding: 3px;
+    gap: 2px;
+  }
+
+  .hand-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    padding: 7px 18px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: background 150ms ease, color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .hand-btn[aria-pressed="true"] {
+    background: var(--bg-surface);
+    color: var(--ink-primary);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  }
+
+  .hand-btn .hand-tag {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ink-muted);
+  }
+
+  .hand-btn[aria-pressed="true"] .hand-tag {
+    color: var(--accent-violet);
+  }
+
+  /* Header Right Controls */
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .comp-toggle-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 12px 5px 14px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-light);
+    border-radius: var(--r-btn);
+  }
+
+  .comp-toggle-label {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--ink-primary);
+  }
+
+  .comp-state-text {
+    font-size: 11.5px;
+    font-weight: 700;
+    min-width: 24px;
+    color: var(--ind-green);
+  }
+
+  .comp-state-text.off {
+    color: var(--ink-muted);
+  }
+
+  .toggle-btn {
+    width: 40px;
+    height: 22px;
+    border-radius: var(--r-sm);
+    background: var(--ind-green);
+    border: 1px solid transparent;
+    padding: 2px;
+    cursor: pointer;
+    position: relative;
+    transition: background 180ms ease;
+  }
+
+  .toggle-btn[aria-checked="false"] {
+    background: var(--bg-control);
+    border-color: var(--border-dark);
+  }
+
+  .toggle-knob {
+    display: block;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    transform: translateX(18px);
+    transition: transform 180ms ease;
+  }
+
+  .toggle-btn[aria-checked="false"] .toggle-knob {
+    transform: translateX(0);
+  }
+
+  /* Buttons */
+  .btn-primary {
+    height: 38px;
+    padding: 0 18px;
+    border-radius: var(--r-btn);
+    border: none;
+    background: var(--btn-primary-bg);
+    color: var(--btn-primary-ink);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    transition: background 150ms ease, transform 120ms ease;
+  }
+
+  .btn-primary:hover {
+    background: var(--btn-primary-hover);
+  }
+
+  .btn-primary:active {
+    transform: translateY(1px);
+  }
+
+  .btn-secondary {
+    height: 38px;
+    padding: 0 14px;
+    border-radius: var(--r-btn);
+    border: 1px solid var(--border-mid);
+    background: var(--btn-secondary-bg);
+    color: var(--btn-secondary-ink);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+
+  .btn-secondary:hover {
+    border-color: var(--border-dark);
+    background: #efefef;
+  }
+
+  /* Main Workspace Grid */
+  .workspace {
+    display: grid;
+    grid-template-columns: 1.25fr 0.95fr;
+    gap: 20px;
+    padding: 20px 24px 24px;
+    background: var(--bg-page);
+  }
+
+  .col-left,
+  .col-right {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    min-width: 0;
+  }
+
+  /* Dark Real-time Visualizer Window (signature style from reference) */
+  .viz-window {
+    background: var(--win-face);
+    border: 2px solid var(--win-toolbar);
+    border-radius: var(--r-win);
+    box-shadow: var(--shadow-win);
+    color: var(--win-text);
+    overflow: hidden;
+  }
+
+  .viz-toolbar {
+    height: 36px;
+    padding: 0 14px;
+    background: var(--win-toolbar);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .viz-dots {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .viz-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #4a4a4e;
+  }
+
+  .viz-toolbar-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--win-text);
+    letter-spacing: -0.1px;
+  }
+
+  .viz-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--win-badge-ink);
+  }
+
+  .viz-status-pill .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ind-teal);
+  }
+
+  .viz-body {
+    padding: 16px 18px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .viz-canvas-grid {
+    display: grid;
+    grid-template-columns: 1fr 188px;
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  .stick-well {
+    background: var(--win-well);
+    border-radius: var(--r-well);
+    position: relative;
+    height: 236px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    cursor: crosshair;
+    touch-action: none;
+  }
+
+  .stick-well canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .well-caption {
+    position: absolute;
+    top: 10px;
+    left: 12px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--win-caption);
+    pointer-events: none;
+  }
+
+  .well-legend {
+    position: absolute;
+    bottom: 10px;
+    left: 12px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 10.5px;
+    color: var(--win-badge-ink);
+    pointer-events: none;
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .legend-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+  }
+
+  /* Side Readout Panel inside Dark Window */
+  .readout-stack {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .readout-box {
+    background: var(--win-well);
+    border-radius: var(--r-well);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .readout-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--win-caption);
+  }
+
+  .readout-val {
+    font-size: 18px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.3px;
+    color: var(--ind-mint);
+  }
+
+  .readout-val.corrected {
+    color: var(--ind-teal);
+  }
+
+  .readout-sub {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--win-badge-ink);
+    background: var(--win-badge);
+    padding: 4px 8px;
+    border-radius: 4px;
+  }
+
+  /* Trigger Depth Slider Bar */
+  .trigger-control {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .trigger-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .trigger-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--win-text);
+  }
+
+  .trigger-badge {
+    background: var(--win-badge);
+    color: var(--ind-mint);
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    padding: 3px 8px;
+    border-radius: 4px;
+  }
+
+  input[type="range"].dark-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 6px;
+    border-radius: 4px;
+    background: var(--win-slider);
+    outline: none;
+    cursor: pointer;
+  }
+
+  input[type="range"].dark-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+    cursor: pointer;
+  }
+
+  input[type="range"].dark-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border: none;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+    cursor: pointer;
+  }
+
+  /* Light Cards (Graph & Calibration Steps) */
+  .card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-light);
+    border-radius: var(--r-card);
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .card-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.2px;
+    color: var(--ink-primary);
+  }
+
+  .card-meta {
+    font-size: 12px;
+    color: var(--ink-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  /* Drift Offset Graph */
+  .graph-wrap {
+    position: relative;
+    height: 186px;
+    width: 100%;
+    background: var(--bg-card);
+    border: 1px solid var(--border-light);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .graph-wrap canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .graph-legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+
+  .graph-swatch {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 500;
+  }
+
+  .swatch-line {
+    width: 12px;
+    height: 3px;
+    border-radius: 2px;
+  }
+
+  /* Calibration Steps */
+  .step-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .step-item {
+    width: 100%;
+    text-align: left;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-light);
+    border-radius: 12px;
+    padding: 13px 14px;
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+
+  .step-item:hover {
+    border-color: var(--border-dark);
+  }
+
+  .step-item.active {
+    border-color: var(--ink-primary);
+    background: var(--bg-subtle);
+  }
+
+  .step-num {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--bg-control);
+    color: var(--ink-secondary);
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .step-item.active .step-num {
+    background: var(--ink-primary);
+    color: #ffffff;
+  }
+
+  .step-item.done .step-num {
+    background: var(--ind-green);
+    color: #ffffff;
+  }
+
+  .step-text {
+    flex: 1;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--ink-primary);
+    font-weight: 500;
+  }
+
+  .step-state {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink-muted);
+    white-space: nowrap;
+    margin-top: 2px;
+  }
+
+  .step-item.done .step-state {
+    color: #15803d;
+  }
+
+  .step-item.active .step-state {
+    color: var(--accent-violet);
+  }
+
+  /* Record Control Area */
+  .record-panel {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-light);
+    border-radius: 12px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .record-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .btn-record {
+    height: 42px;
+    padding: 0 20px;
+    border-radius: var(--r-btn);
+    border: none;
+    background: var(--win-face);
+    color: #ffffff;
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    transition: background 150ms ease, transform 120ms ease;
+  }
+
+  .btn-record:hover {
+    background: #25252a;
+  }
+
+  .btn-record:active {
+    transform: translateY(1px);
+  }
+
+  .rec-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--ind-red);
+    box-shadow: 0 0 0 3px var(--ind-red-halo);
+  }
+
+  .btn-record.recording .rec-dot {
+    animation: pulse-rec 0.9s infinite ease-in-out;
+  }
+
+  @keyframes pulse-rec {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.22); opacity: 0.72; }
+  }
+
+  .rec-meta {
+    font-size: 12px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rec-progress-track {
+    width: 100%;
+    height: 5px;
+    background: var(--border-mid);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+
+  .rec-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--ind-red);
+    transition: width 80ms linear;
+  }
+
+  /* Apply / Save Card */
+  .apply-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-light);
+    border-radius: var(--r-card);
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: auto;
+  }
+
+  .apply-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+
+  .apply-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+    color: var(--ink-primary);
+  }
+
+  .apply-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .apply-actions .btn-primary {
+    flex: 1;
+    justify-content: center;
+    height: 42px;
+  }
+
+  .apply-actions .btn-secondary {
+    height: 42px;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%) translateY(16px);
+    background: var(--win-face);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 10px 18px;
+    border-radius: var(--r-btn);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease, transform 180ms ease;
+    z-index: 50;
+  }
+
+  .toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  @media (max-width: 960px) {
+    .workspace {
+      grid-template-columns: 1fr;
+    }
+    .app-header {
+      height: auto;
+      padding: 14px 18px;
+      flex-wrap: wrap;
+    }
+  }
+
+  @media (max-width: 600px) {
+    body {
+      padding: 12px;
+    }
+    .workspace {
+      padding: 14px;
+    }
+    .viz-canvas-grid {
+      grid-template-columns: 1fr;
+    }
+    .readout-stack {
+      flex-direction: row;
+    }
+    .readout-box {
+      flex: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .btn-record.recording .rec-dot {
+      animation: none;
+    }
+    * {
+      transition-duration: 0.01ms !important;
+    }
+  }
+</style>
+</head>
+<body>
+
+<main class="app-shell">
+  <!-- Top Application Bar -->
+  <header class="app-header">
+    <div class="brand-group">
+      <div class="wordmark" aria-label="TriggerDriftComp">
+        <svg viewBox="0 0 8 18" fill="none" aria-hidden="true">
+          <path d="M6.5 2H2.5V16H6.5" stroke="#6b21e8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>TriggerDriftComp</span>
+        <svg viewBox="0 0 8 18" fill="none" aria-hidden="true">
+          <path d="M1.5 2H5.5V16H1.5" stroke="#ec4899" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="steam-status">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>SteamVR 接続中</span>
+      </div>
+    </div>
+
+    <!-- Left / Right Hand Switch -->
+    <div class="hand-switch" role="group" aria-label="コントローラーの選択">
+      <button type="button" class="hand-btn" id="btnHandLeft" aria-pressed="true">
+        <span class="hand-tag">L</span>
+        <span>左手</span>
+      </button>
+      <button type="button" class="hand-btn" id="btnHandRight" aria-pressed="false">
+        <span class="hand-tag">R</span>
+        <span>右手</span>
+      </button>
+    </div>
+
+    <!-- Compensation On/Off -->
+    <div class="header-actions">
+      <div class="comp-toggle-wrap">
+        <span class="comp-toggle-label">補正</span>
+        <button type="button" class="toggle-btn" id="compToggle" role="switch" aria-checked="true" aria-label="補正のオンオフ">
+          <span class="toggle-knob"></span>
+        </button>
+        <span class="comp-state-text" id="compStateText">ON</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main 2-Column Workspace -->
+  <div class="workspace">
+    <!-- Left Column: Live Visualizer + Drift Graph -->
+    <section class="col-left">
+      <!-- Dark Calibration Visualizer -->
+      <div class="viz-window">
+        <div class="viz-toolbar">
+          <div class="viz-dots" aria-hidden="true">
+            <span class="viz-dot"></span>
+            <span class="viz-dot"></span>
+            <span class="viz-dot"></span>
+          </div>
+          <span class="viz-toolbar-title" id="vizHandTitle">左手コントローラー — リアルタイムモニター</span>
+          <span class="viz-status-pill">
+            <span class="dot" id="vizStatusDot"></span>
+            <span id="vizStatusLabel">補正有効</span>
+          </span>
+        </div>
+
+        <div class="viz-body">
+          <div class="viz-canvas-grid">
+            <!-- 2D Stick Position Crosshair -->
+            <div class="stick-well" id="stickWell" role="img" aria-label="スティックの現在位置と補正後位置のリアルタイム表示">
+              <span class="well-caption">スティック位置 (ドラッグでテスト)</span>
+              <canvas id="stickCanvas"></canvas>
+              <div class="well-legend">
+                <span class="legend-item"><span class="legend-dot" style="background:#f59e0b"></span>Raw (補正前)</span>
+                <span class="legend-item"><span class="legend-dot" style="background:#2dd4bf"></span>補正後</span>
+              </div>
+            </div>
+
+            <!-- Live Numeric Readouts -->
+            <div class="readout-stack">
+              <div class="readout-box">
+                <div class="readout-head">
+                  <span>X 軸</span>
+                  <span style="color:#2dd4bf">補正後</span>
+                </div>
+                <div class="readout-val corrected" id="valCorrX">0.000</div>
+                <div class="readout-sub">
+                  <span>Raw</span>
+                  <span id="valRawX">+0.042</span>
+                </div>
+              </div>
+
+              <div class="readout-box">
+                <div class="readout-head">
+                  <span>Y 軸</span>
+                  <span style="color:#2dd4bf">補正後</span>
+                </div>
+                <div class="readout-val corrected" id="valCorrY">0.000</div>
+                <div class="readout-sub">
+                  <span>Raw</span>
+                  <span id="valRawY">-0.088</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Trigger Depth Slider & Live Percentage -->
+          <div class="trigger-control">
+            <div class="trigger-header">
+              <label class="trigger-label" for="triggerSlider">トリガーの深さ</label>
+              <span class="trigger-badge" id="triggerPct">38.0%</span>
+            </div>
+            <input type="range" id="triggerSlider" class="dark-slider" min="0" max="100" step="0.5" value="38">
+          </div>
+        </div>
+      </div>
+
+      <!-- Drift Offset Graph (X & Y vs Trigger Depth) -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">トリガーの深さごとのずれ量 (X軸 / Y軸)</h2>
+          <div class="graph-legend">
+            <span class="graph-swatch"><span class="swatch-line" style="background:#2dd4bf"></span>X軸</span>
+            <span class="graph-swatch"><span class="swatch-line" style="background:#ec4899"></span>Y軸</span>
+          </div>
+        </div>
+        <div class="graph-wrap" role="img" aria-label="トリガーの深さ0%から100%に対するX軸とY軸のずれ量グラフ">
+          <canvas id="driftGraph"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Calibration Steps, Record & Apply -->
+    <section class="col-right">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">測定の手順</h2>
+          <span class="card-meta" id="stepProgressText">3 / 3 完了</span>
+        </div>
+
+        <div class="step-list" role="list">
+          <button type="button" class="step-item done" data-step="0">
+            <span class="step-num">1</span>
+            <span class="step-text">スティックを離したまま、トリガーを最後までゆっくり何度か引く</span>
+            <span class="step-state">完了</span>
+          </button>
+
+          <button type="button" class="step-item done" data-step="1">
+            <span class="step-num">2</span>
+            <span class="step-text">トリガーを離してスティックで円を描く</span>
+            <span class="step-state">完了</span>
+          </button>
+
+          <button type="button" class="step-item active done" data-step="2">
+            <span class="step-num">3</span>
+            <span class="step-text">トリガーを引いたままスティックで円を描く</span>
+            <span class="step-state">選択中</span>
+          </button>
+        </div>
+
+        <div class="record-panel">
+          <div class="record-row">
+            <button type="button" class="btn-record" id="btnRecord">
+              <span class="rec-dot" aria-hidden="true"></span>
+              <span id="recBtnLabel">ステップ 3 を録画</span>
+            </button>
+            <span class="rec-meta" id="recMeta">待機中</span>
+          </div>
+          <div class="rec-progress-track">
+            <div class="rec-progress-fill" id="recProgressFill"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Save & Apply Table -->
+      <div class="apply-card">
+        <div class="apply-status">
+          <span class="apply-badge">
+            <span class="status-dot" id="applyDot"></span>
+            <span id="applyStatusText">テーブル適用済み</span>
+          </span>
+          <span>SteamVR再起動不要</span>
+        </div>
+        <div class="apply-actions">
+          <button type="button" class="btn-secondary" id="btnReset">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="1 4 1 10 7 10"></polyline>
+              <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+            </svg>
+            <span>リセット</span>
+          </button>
+          <button type="button" class="btn-primary" id="btnSaveApply">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            <span>テーブルを保存して適用</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <span class="status-dot"></span>
+  <span id="toastMsg">テーブルを保存し、SteamVRに即時反映しました</span>
+</div>
+
+<script>
+(() => {
+  // Independent drift calibration profiles for Left and Right Quest 3 controllers
+  const profiles = {
+    left: {
+      label: '左手コントローラー',
+      // Drift curve parameters (magnet pull increases non-linearly with trigger depth)
+      driftX: (t) => 0.015 * t + 0.145 * Math.pow(t, 2.1),
+      driftY: (t) => -0.025 * t - 0.210 * Math.pow(t, 1.85),
+      stepsDone: [true, true, true],
+      dirty: false
+    },
+    right: {
+      label: '右手コントローラー',
+      driftX: (t) => -0.018 * t - 0.165 * Math.pow(t, 2.0),
+      driftY: (t) => -0.020 * t - 0.185 * Math.pow(t, 1.9),
+      stepsDone: [true, true, false],
+      dirty: false
+    }
+  };
+
+  let currentHand = 'left';
+  let compEnabled = true;
+  let activeStep = 2;
+  let triggerDepth = 0.38; // 0..1
+  let userStick = { x: 0, y: 0 }; // User's intended stick position (-1..1)
+  let isDraggingStick = false;
+  let isRecording = false;
+  let recTimer = null;
+
+  // DOM refs
+  const btnHandLeft = document.getElementById('btnHandLeft');
+  const btnHandRight = document.getElementById('btnHandRight');
+  const compToggle = document.getElementById('compToggle');
+  const compStateText = document.getElementById('compStateText');
+  const vizHandTitle = document.getElementById('vizHandTitle');
+  const vizStatusDot = document.getElementById('vizStatusDot');
+  const vizStatusLabel = document.getElementById('vizStatusLabel');
+  const triggerSlider = document.getElementById('triggerSlider');
+  const triggerPct = document.getElementById('triggerPct');
+  const valRawX = document.getElementById('valRawX');
+  const valRawY = document.getElementById('valRawY');
+  const valCorrX = document.getElementById('valCorrX');
+  const valCorrY = document.getElementById('valCorrY');
+  const stickWell = document.getElementById('stickWell');
+  const stickCanvas = document.getElementById('stickCanvas');
+  const driftGraph = document.getElementById('driftGraph');
+  const stepItems = Array.from(document.querySelectorAll('.step-item'));
+  const stepProgressText = document.getElementById('stepProgressText');
+  const btnRecord = document.getElementById('btnRecord');
+  const recBtnLabel = document.getElementById('recBtnLabel');
+  const recMeta = document.getElementById('recMeta');
+  const recProgressFill = document.getElementById('recProgressFill');
+  const btnSaveApply = document.getElementById('btnSaveApply');
+  const btnReset = document.getElementById('btnReset');
+  const applyDot = document.getElementById('applyDot');
+  const applyStatusText = document.getElementById('applyStatusText');
+  const toast = document.getElementById('toast');
+  const toastMsg = document.getElementById('toastMsg');
+
+  let toastTimer = null;
+  function showToast(msg) {
+    toastMsg.textContent = msg;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
+  }
+
+  function fmt(v) {
+    const sign = v >= 0 ? '+' : '';
+    return sign + v.toFixed(3);
+  }
+
+  function getDrift(t) {
+    const p = profiles[currentHand];
+    return { x: p.driftX(t), y: p.driftY(t) };
+  }
+
+  function updateReadouts() {
+    const d = getDrift(triggerDepth);
+    const rawX = Math.max(-1, Math.min(1, userStick.x + d.x));
+    const rawY = Math.max(-1, Math.min(1, userStick.y + d.y));
+    const corrX = compEnabled ? Math.max(-1, Math.min(1, rawX - d.x)) : rawX;
+    const corrY = compEnabled ? Math.max(-1, Math.min(1, rawY - d.y)) : rawY;
+
+    triggerPct.textContent = (triggerDepth * 100).toFixed(1) + '%';
+    valRawX.textContent = fmt(rawX);
+    valRawY.textContent = fmt(rawY);
+    valCorrX.textContent = fmt(corrX);
+    valCorrY.textContent = fmt(corrY);
+
+    drawStick(rawX, rawY, corrX, corrY);
+    drawGraph();
+  }
+
+  function sizeCanvas(canvas) {
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(rect.width));
+    const h = Math.max(1, Math.floor(rect.height));
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h };
+  }
+
+  function drawStick(rawX, rawY, corrX, corrY) {
+    const { ctx, w, h } = sizeCanvas(stickCanvas);
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = w / 2;
+    const cy = h / 2;
+    const radius = Math.min(w, h) * 0.38;
+
+    // Outer boundary circle
+    ctx.strokeStyle = '#3a3a3e';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Inner deadzone reference ring
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius * 0.35, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Crosshair axes
+    ctx.strokeStyle = '#3a3a3e';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - radius - 8, cy);
+    ctx.lineTo(cx + radius + 8, cy);
+    ctx.moveTo(cx, cy - radius - 8);
+    ctx.lineTo(cx, cy + radius + 8);
+    ctx.stroke();
+
+    // Axis labels
+    ctx.fillStyle = '#7a7a80';
+    ctx.font = '500 10px Inter, sans-serif';
+    ctx.fillText('X', cx + radius + 12, cy + 3);
+    ctx.fillText('Y', cx - 3, cy - radius - 12);
+
+    const rx = cx + rawX * radius;
+    const ry = cy - rawY * radius;
+    const kx = cx + corrX * radius;
+    const ky = cy - corrY * radius;
+
+    // Compensation vector line
+    if (compEnabled && Math.hypot(rx - kx, ry - ky) > 1.5) {
+      ctx.strokeStyle = 'rgba(45, 212, 191, 0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(kx, ky);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Raw drifted point (amber)
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+    ctx.beginPath();
+    ctx.arc(rx, ry, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(rx, ry, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Corrected point (teal)
+    ctx.fillStyle = 'rgba(45, 212, 191, 0.22)';
+    ctx.beginPath();
+    ctx.arc(kx, ky, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2dd4bf';
+    ctx.beginPath();
+    ctx.arc(kx, ky, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawGraph() {
+    const { ctx, w, h } = sizeCanvas(driftGraph);
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = { top: 18, right: 18, bottom: 28, left: 44 };
+    const gw = w - pad.left - pad.right;
+    const gh = h - pad.top - pad.bottom;
+    const maxAbs = 0.30; // ±0.30 stick units
+
+    const xOf = (t) => pad.left + t * gw;
+    const yOf = (v) => pad.top + gh * (0.5 - v / (maxAbs * 2));
+
+    // Horizontal grid lines
+    const ticks = [0.25, 0, -0.25];
+    ctx.font = '500 10px Inter, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ticks.forEach((v) => {
+      const y = yOf(v);
+      ctx.strokeStyle = v === 0 ? '#dddddd' : '#f0f0f2';
+      ctx.lineWidth = v === 0 ? 1.2 : 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + gw, y);
+      ctx.stroke();
+
+      ctx.fillStyle = '#969696';
+      ctx.fillText((v > 0 ? '+' : '') + v.toFixed(2), pad.left - 8, y);
+    });
+
+    // X-axis percentage labels
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    [0, 0.25, 0.5, 0.75, 1].forEach((t) => {
+      const x = xOf(t);
+      ctx.fillStyle = '#969696';
+      ctx.fillText(Math.round(t * 100) + '%', x, pad.top + gh + 8);
+    });
+
+    const p = profiles[currentHand];
+
+    // Draw X-axis drift curve (#2dd4bf)
+    ctx.strokeStyle = '#2dd4bf';
+    ctx.lineWidth = 2.25;
+    ctx.beginPath();
+    for (let i = 0; i <= 50; i++) {
+      const t = i / 50;
+      const x = xOf(t);
+      const y = yOf(p.driftX(t));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Draw Y-axis drift curve (#ec4899)
+    ctx.strokeStyle = '#ec4899';
+    ctx.lineWidth = 2.25;
+    ctx.beginPath();
+    for (let i = 0; i <= 50; i++) {
+      const t = i / 50;
+      const x = xOf(t);
+      const y = yOf(p.driftY(t));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Live trigger depth vertical cursor
+    const cx = xOf(triggerDepth);
+    ctx.strokeStyle = '#080808';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(cx, pad.top);
+    ctx.lineTo(cx, pad.top + gh);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Active points on curves
+    const dx = p.driftX(triggerDepth);
+    const dy = p.driftY(triggerDepth);
+
+    ctx.fillStyle = '#2dd4bf';
+    ctx.beginPath();
+    ctx.arc(cx, yOf(dx), 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ec4899';
+    ctx.beginPath();
+    ctx.arc(cx, yOf(dy), 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function updateStepsUI() {
+    const p = profiles[currentHand];
+    const doneCount = p.stepsDone.filter(Boolean).length;
+    stepProgressText.textContent = `${doneCount} / 3 完了`;
+
+    stepItems.forEach((item, idx) => {
+      const isDone = p.stepsDone[idx];
+      const isActive = idx === activeStep;
+      item.classList.toggle('done', isDone);
+      item.classList.toggle('active', isActive);
+      const stateEl = item.querySelector('.step-state');
+      if (isActive) stateEl.textContent = isDone ? '選択中・完了' : '選択中';
+      else stateEl.textContent = isDone ? '完了' : '未測定';
+    });
+
+    if (!isRecording) {
+      recBtnLabel.textContent = `ステップ ${activeStep + 1} を録画`;
+    }
+
+    if (p.dirty) {
+      applyDot.style.background = '#f59e0b';
+      applyStatusText.textContent = '未保存の変更あり';
+    } else {
+      applyDot.style.background = '#34d399';
+      applyStatusText.textContent = 'テーブル適用済み';
+    }
+  }
+
+  function setHand(hand) {
+    currentHand = hand;
+    btnHandLeft.setAttribute('aria-pressed', String(hand === 'left'));
+    btnHandRight.setAttribute('aria-pressed', String(hand === 'right'));
+    vizHandTitle.textContent = `${profiles[hand].label} — リアルタイムモニター`;
+    updateStepsUI();
+    updateReadouts();
+  }
+
+  // Hand switch listeners
+  btnHandLeft.addEventListener('click', () => setHand('left'));
+  btnHandRight.addEventListener('click', () => setHand('right'));
+
+  // Compensation toggle
+  compToggle.addEventListener('click', () => {
+    compEnabled = !compEnabled;
+    compToggle.setAttribute('aria-checked', String(compEnabled));
+    compStateText.textContent = compEnabled ? 'ON' : 'OFF';
+    compStateText.classList.toggle('off', !compEnabled);
+    vizStatusDot.style.background = compEnabled ? '#2dd4bf' : '#9ca3af';
+    vizStatusLabel.textContent = compEnabled ? '補正有効' : '補正オフ';
+    updateReadouts();
+  });
+
+  // Trigger slider
+  triggerSlider.addEventListener('input', (e) => {
+    triggerDepth = parseFloat(e.target.value) / 100;
+    updateReadouts();
+  });
+
+  // Interactive stick dragging inside dark visualizer
+  function updateStickFromPointer(e) {
+    const rect = stickWell.getBoundingClientRect();
+    const cx = rect.width / 2;
+    const cy = rect.height / 2;
+    const radius = Math.min(rect.width, rect.height) * 0.38;
+    let dx = (e.clientX - rect.left - cx) / radius;
+    let dy = -(e.clientY - rect.top - cy) / radius;
+    const mag = Math.hypot(dx, dy);
+    if (mag > 1) {
+      dx /= mag;
+      dy /= mag;
+    }
+    userStick.x = dx;
+    userStick.y = dy;
+    updateReadouts();
+  }
+
+  stickWell.addEventListener('pointerdown', (e) => {
+    isDraggingStick = true;
+    stickWell.setPointerCapture(e.pointerId);
+    updateStickFromPointer(e);
+  });
+
+  stickWell.addEventListener('pointermove', (e) => {
+    if (isDraggingStick) updateStickFromPointer(e);
+  });
+
+  stickWell.addEventListener('pointerup', () => {
+    isDraggingStick = false;
+    userStick.x = 0;
+    userStick.y = 0;
+    updateReadouts();
+  });
+
+  // Step selection
+  stepItems.forEach((item, idx) => {
+    item.addEventListener('click', () => {
+      if (isRecording) return;
+      activeStep = idx;
+      updateStepsUI();
+    });
+  });
+
+  // Record button simulation
+  btnRecord.addEventListener('click', () => {
+    if (isRecording) {
+      clearInterval(recTimer);
+      isRecording = false;
+      btnRecord.classList.remove('recording');
+      recProgressFill.style.width = '0%';
+      recMeta.textContent = '中断しました';
+      updateStepsUI();
+      return;
+    }
+
+    isRecording = true;
+    btnRecord.classList.add('recording');
+    recBtnLabel.textContent = '録画を停止';
+    let progress = 0;
+
+    recTimer = setInterval(() => {
+      progress += 4;
+      recProgressFill.style.width = Math.min(100, progress) + '%';
+      recMeta.textContent = `記録中... ${Math.round(progress * 2.4)} サンプル`;
+
+      // Animate trigger depth during step 1 or 3 recording
+      if (activeStep === 0 || activeStep === 2) {
+        triggerDepth = Math.sin((progress / 100) * Math.PI);
+        triggerSlider.value = (triggerDepth * 100).toFixed(1);
+        updateReadouts();
+      }
+
+      if (progress >= 100) {
+        clearInterval(recTimer);
+        isRecording = false;
+        btnRecord.classList.remove('recording');
+        profiles[currentHand].stepsDone[activeStep] = true;
+        profiles[currentHand].dirty = true;
+        recMeta.textContent = '記録完了';
+        if (activeStep < 2) activeStep++;
+        updateStepsUI();
+        showToast(`ステップ ${activeStep} のデータを記録しました`);
+      }
+    }, 80);
+  });
+
+  // Save & Apply
+  btnSaveApply.addEventListener('click', () => {
+    profiles[currentHand].dirty = false;
+    updateStepsUI();
+    showToast(`${profiles[currentHand].label}のテーブルを保存し、SteamVRに即時反映しました`);
+  });
+
+  // Reset
+  btnReset.addEventListener('click', () => {
+    profiles[currentHand].stepsDone = [false, false, false];
+    profiles[currentHand].dirty = true;
+    activeStep = 0;
+    recProgressFill.style.width = '0%';
+    recMeta.textContent = '待機中';
+    updateStepsUI();
+    showToast(`${profiles[currentHand].label}の測定データをリセットしました`);
+  });
+
+  // Resize observer for crisp canvases
+  const ro = new ResizeObserver(() => updateReadouts());
+  ro.observe(stickWell);
+  ro.observe(driftGraph.parentElement);
+
+  // Initial render
+  setHand('left');
+})();
+</script>
+</body>
+</html>
