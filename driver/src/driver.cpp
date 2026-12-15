@@ -68,6 +68,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       log_line("フックを差し込みました");
     }
     reload(true);
+    started_ = last_reload_ = last_report_ = Clock::now();
     return vr::VRInitError_None;
   }
 
@@ -78,10 +79,18 @@ class Provider : public vr::IServerTrackedDeviceProvider {
 
   const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
 
+  // フレーム数で数えないのは、RunFrame の呼ばれる頻度がリフレッシュレート(Quest 3 は 72/90/120Hz)や
+  // 負荷で変わり、「90 回 = 1 秒」とすると間隔も 1 分後の警告もずれるため
   void RunFrame() override {
-    ++frame_;
-    if (frame_ % 90 == 0) reload(false);           // 約1秒ごとに設定ファイルを確認
-    if (frame_ % (90 * 30) == 0) report_stats();   // 約30秒ごとにフックの稼働状況をログに出す
+    const auto now = Clock::now();
+    if (now - last_reload_ >= std::chrono::seconds(1)) {  // 設定ファイルを確認
+      last_reload_ = now;
+      reload(false);
+    }
+    if (now - last_report_ >= std::chrono::seconds(30)) {  // フックの稼働状況をログに出す
+      last_report_ = now;
+      report_stats(now - started_ >= std::chrono::minutes(1));
+    }
   }
 
   bool ShouldBlockStandbyMode() override { return false; }
@@ -149,12 +158,13 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     }
   }
 
-  void report_stats() {
+  // warn: 起動から1分たったか。それより前は部品の作成が終わっていないことがあり、警告すると誤報になる
+  void report_stats(bool warn) {
     const auto s = tdc_hook::Hook::instance().stats();
     log_line("稼働状況: create=" + std::to_string(s.creates) + " update=" + std::to_string(s.updates) +
              " 補正した回数=" + std::to_string(s.corrected) + " 送り直した回数=" + std::to_string(s.resent) +
              " スティック軸=" + std::to_string(s.tracked_sticks));
-    if (frame_ >= 90 * 60) {
+    if (warn) {
       const std::string w = tdc_hook::Hook::diagnose(s);
       if (!w.empty()) log_line("警告: 1分たっても補正が効いていない可能性があります。" + w);
     }
@@ -164,7 +174,8 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   bool table_loaded_ = false;
   fs::file_time_type table_mtime_ = fs::file_time_type::min();
   fs::file_time_type enabled_mtime_ = fs::file_time_type::min();
-  uint64_t frame_ = 0;
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point started_, last_reload_, last_report_;
 };
 
 Provider g_provider;
