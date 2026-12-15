@@ -2,12 +2,14 @@
 
 import しただけでは何も書かない(設定フォルダは config_dir() を呼んだときに作る)。
 """
+import csv
 import os
 import struct
 import time
 from pathlib import Path
 
 HANDS = ("left", "right")
+CSV_HEADER = ["hand", "phase", "time", "trigger", "x", "y"]
 
 
 def config_dir():
@@ -40,6 +42,40 @@ def write_text_atomic(path, text):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     replace_file(tmp, path)
+
+
+# ---------- 記録 (samples.csv) ----------
+def read_sample_rows(path):
+    """samples.csv の見出しを除いた行。空行と列の足りない行は飛ばす"""
+    path = Path(path)
+    if not path.exists():
+        return []
+    with open(path, newline="") as f:
+        return [r for r in list(csv.reader(f))[1:] if len(r) >= 2]
+
+
+def write_sample_rows(path, rows):
+    """見出しを付けて一時ファイルに書き、置き換える。
+    直接 "w" で開くと、書いている途中で落ちたときに他の手・手順の記録まで消えるため"""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADER)
+        w.writerows(rows)
+    replace_file(tmp, path)
+
+
+def save_phase_rows(path, hand, phase, rows):
+    """同じ手・同じ手順の古い記録を rows で置き換える。rows は (hand, phase, time, trigger, x, y) の文字列の組"""
+    keep = [r for r in read_sample_rows(path) if not (r[0] == hand and r[1] == phase)]
+    write_sample_rows(path, keep + list(rows))
+
+
+def drop_hand_rows(path, hand):
+    """その手の記録をすべて消す"""
+    if Path(path).exists():
+        write_sample_rows(path, [r for r in read_sample_rows(path) if r[0] != hand])
 
 
 # ---------- 補正のオン/オフ (enabled.txt) ----------
