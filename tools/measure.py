@@ -8,18 +8,18 @@
   python measure.py --hand left --phase circle1  # 手順3: トリガーを引いたまま円を描く
 
 SteamVR が起動していてコントローラーが接続されている必要があります。
-記録は samples.csv に書かれます (hand,phase,time,trigger,x,y)。同じ手・同じ手順の古い記録は置き換えます。
+記録は設定フォルダ(既定 %LOCALAPPDATA%/TriggerDriftComp)の samples.csv に書かれます (hand,phase,time,trigger,x,y)。
+同じ手・同じ手順の古い記録は置き換えます。--out で場所を変えられます。
 ドライバーから補正前の値が届いていればそれを記録し、届いていなければ記録中だけ補正をオフにします
 (SteamVR から読める値は、補正が効いていると補正後の値になるため)。
 """
 import argparse
-import csv
 import os
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tdc_common import RawShm, config_dir, pause_enabled, resume_enabled  # noqa: E402
+from tdc_common import RawShm, config_dir, pause_enabled, resume_enabled, save_phase_rows  # noqa: E402
 
 PHASES = {
     "pull": "スティックを離したまま、トリガーを最後までゆっくり引いて戻す動きを繰り返す。引き切ったら強弱をつけて握り込む",
@@ -93,22 +93,6 @@ def read_raw_or_vr(vrs, idx, args, shm, use_raw):
     return read(vrs, idx, args.stick_axis, args.trigger_axis)
 
 
-def save_rows(path, hand, phase, rows):
-    """同じ手・同じ手順の古い記録を置き換えて書く(ui_server.py と同じ扱い)"""
-    keep = []
-    if os.path.exists(path):
-        with open(path, newline="") as f:
-            keep = [r for r in csv.reader(f) if r][1:]
-    keep = [r for r in keep if len(r) >= 2 and not (r[0] == hand and r[1] == phase)]
-    tmp = path + ".tmp"
-    with open(tmp, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["hand", "phase", "time", "trigger", "x", "y"])
-        w.writerows(keep)
-        w.writerows(rows)
-    os.replace(tmp, path)
-
-
 def record(openvr, vrs, args):
     idx = find_controller(openvr, vrs, args.hand)
     cfg = config_dir()
@@ -128,7 +112,7 @@ def record(openvr, vrs, args):
     print(f"\n{len(rows)} サンプル")
     if len(rows) < 100:
         sys.exit("サンプルが少なすぎます。コントローラーの入力が取れていません (--probe で確認)")
-    save_rows(args.out, args.hand, args.phase, rows)
+    save_phase_rows(args.out, args.hand, args.phase, rows)
     print(f"{args.out} に書きました")
 
 
@@ -163,10 +147,13 @@ def main():
     ap.add_argument("--hand", choices=["left", "right"])
     ap.add_argument("--phase", choices=list(PHASES))
     ap.add_argument("--seconds", type=float, default=20.0)
-    ap.add_argument("--out", default="samples.csv")
+    # 既定は設定画面と同じ場所。カレントフォルダに書くと、設定画面や fit.py の既定と別のファイルになる
+    ap.add_argument("--out", default=None, help="記録の書き先(既定: 設定フォルダの samples.csv)")
     ap.add_argument("--stick-axis", type=int, default=0, help="スティックの軸番号 (既定 0)")
     ap.add_argument("--trigger-axis", type=int, default=1, help="トリガーの軸番号 (既定 1)")
     args = ap.parse_args()
+    if args.out is None:
+        args.out = str(config_dir() / "samples.csv")
 
     if resume_enabled(config_dir()):  # 前回、録画中に終了して補正が止まったままになっていた
         print("前回の録画中に止めた補正をオンに戻しました")

@@ -13,7 +13,6 @@
 samples.csv, table.txt, enabled.txt を置く。ドライバーは table.txt と enabled.txt を約1秒ごとに読み直す。
 """
 import argparse
-import csv
 import json
 import math
 import os
@@ -29,8 +28,9 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit  # noqa: E402
-from tdc_common import (HANDS, RawShm, cancel_resume, config_dir, get_enabled as _get_enabled,  # noqa: E402
-                        pause_enabled, resume_enabled, set_enabled as _set_enabled)
+from tdc_common import (HANDS, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
+                        get_enabled as _get_enabled, pause_enabled, resume_enabled, save_phase_rows,
+                        set_enabled as _set_enabled)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -48,6 +48,10 @@ PHASES = {
 STEP_ORDER = ["pull", "circle0", "circle1"]
 COUNTDOWN = 3.0
 RATE = 90.0
+# pull でスティックに触れていたとみなす、静止時の中心からの距離と、その割合。
+# ずれは握り込みを含めて 0.2 程度を想定(gen_synth.py と README の sat 例)。実機でそれより大きいなら広げること
+STICK_TOUCH_RADIUS = 0.4
+STICK_TOUCH_FRAC = 0.05
 
 
 CFG = config_dir()
@@ -64,14 +68,6 @@ def get_enabled():
 
 def set_enabled(v):
     _set_enabled(v, CFG)
-
-
-def read_csv_rows():
-    """samples.csv の行(見出しを含む)。空行は飛ばす"""
-    if not CSV_PATH.exists():
-        return []
-    with open(CSV_PATH, newline="") as f:
-        return [r for r in csv.reader(f) if r]
 
 
 def table_offsets(hand):
@@ -401,6 +397,8 @@ class Recorder:
         frac = lambda pred: sum(1 for t in trig if pred(t)) / len(trig)
         if self.phase == "pull" and max(trig) < 0.8:
             return "トリガーを最後まで引けていません。もう一度記録してください"
+        if self.phase == "pull" and self.stick_touched(rows):
+            return "記録中にスティックが動いています。スティックから指を離して、もう一度記録してください"
         if self.phase == "circle1" and frac(lambda t: t >= 0.8) < 0.7:
             return "トリガーを引き続けられていません。もう一度記録してください"
         if self.phase == "circle0" and frac(lambda t: t < 0.1) < 0.7:
@@ -409,16 +407,24 @@ class Recorder:
             return "スティックを端まで倒せていません。もう一度記録してください"
         return None
 
+    @staticmethod
+    def stick_touched(rows):
+        """pull の記録で、スティックを倒していたか。
+        想定するずれより十分大きく動いたサンプルが一定以上あれば、指が触れていたとみなす。
+        混ざると fit.py の中央値がその向きに引っ張られ、テーブル全体がずれる"""
+        rest = [(x, y) for _, tr, x, y in rows if tr < 0.03]
+        if len(rest) < 20:
+            return False  # 静止時の中心が決まらない。fit.py 側でサンプル不足として弾かれる
+        bx = sorted(p[0] for p in rest)[len(rest) // 2]
+        by = sorted(p[1] for p in rest)[len(rest) // 2]
+        far = sum(1 for _, _, x, y in rows if math.hypot(x - bx, y - by) > STICK_TOUCH_RADIUS)
+        return far / len(rows) > STICK_TOUCH_FRAC
+
     def save(self, rows):
         with LOCK:
-            # 同じ手・同じステップの古い記録は置き換える
-            keep = [r for r in read_csv_rows()[1:] if len(r) >= 2 and not (r[0] == self.hand and r[1] == self.phase)]
-            with open(CSV_PATH, "w", newline="") as f:
-                w = csv.writer(f)
-                w.writerow(["hand", "phase", "time", "trigger", "x", "y"])
-                w.writerows(keep)
-                for t, tr, x, y in rows:
-                    w.writerow([self.hand, self.phase, f"{t:.4f}", f"{tr:.5f}", f"{x:.5f}", f"{y:.5f}"])
+            save_phase_rows(CSV_PATH, self.hand, self.phase,
+                            [(self.hand, self.phase, f"{t:.4f}", f"{tr:.5f}", f"{x:.5f}", f"{y:.5f}")
+                             for t, tr, x, y in rows])
 
 
 # ---------- API ----------
@@ -507,11 +513,7 @@ def api_post(path, body):
         if hand not in HANDS:
             return {"error": "hand が不正です"}, 400
         with LOCK:
-            if CSV_PATH.exists():
-                rows = read_csv_rows()
-                head, rest = rows[:1], [r for r in rows[1:] if r[0] != hand]
-                with open(CSV_PATH, "w", newline="") as f:
-                    csv.writer(f).writerows(head + rest)
+            drop_hand_rows(CSV_PATH, hand)
         return {"reset": True}
     return {"error": "not found"}, 404
 

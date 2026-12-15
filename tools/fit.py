@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """measure.py の記録(samples.csv)から、トリガー深さごとのずれ量テーブルを作る。
 
-  python fit.py --csv samples.csv --out table.txt
+  python fit.py                                    # 設定フォルダの samples.csv から table.txt を作る
+  python fit.py --csv samples.csv --out table.txt  # 場所を指定する
 
 phase=pull(スティックを離してトリガーを動かす)から、トリガー深さごとのスティック値の
 中央値を取り、トリガーがほぼ0のときの値を引いたものを「ずれ量」にする。
@@ -18,7 +19,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tdc_common import replace_file  # noqa: E402
+from tdc_common import config_dir, replace_file  # noqa: E402
 
 SAT = 0.9995       # これ以上は張り付き(compensate.hpp の kSatTrigger と同じ)
 SAT_MIN = 30       # 握り込みのデッドゾーンを作るのに要る張り付きサンプル数
@@ -276,13 +277,14 @@ def read_existing(path):
     if not os.path.exists(path):
         return blocks
     cur = None
-    for line in open(path, encoding="utf-8"):
-        s = line.strip()
-        if s.startswith("hand "):
-            cur = s.split()[1]
-            blocks[cur] = []
-        if cur and s and not s.startswith("#"):
-            blocks[cur].append(line.rstrip("\n"))
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if s.startswith("hand "):
+                cur = s.split()[1]
+                blocks[cur] = []
+            if cur and s and not s.startswith("#"):
+                blocks[cur].append(line.rstrip("\n"))
     return blocks
 
 
@@ -320,10 +322,15 @@ def apply_hand(csv_path, table_path, hand, bins=33):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--csv", default="samples.csv")
-    ap.add_argument("--out", default="table.txt")
+    # 既定は設定フォルダ。ドライバーはそこの table.txt しか読まないので、カレントフォルダに書いても効かない
+    ap.add_argument("--csv", default=None, help="記録(既定: 設定フォルダの samples.csv)")
+    ap.add_argument("--out", default=None, help="テーブルの書き先(既定: 設定フォルダの table.txt)")
     ap.add_argument("--bins", type=int, default=33)
     args = ap.parse_args()
+    if args.csv is None or args.out is None:
+        cfg = config_dir()
+        args.csv = args.csv or str(cfg / "samples.csv")
+        args.out = args.out or str(cfg / "table.txt")
 
     data = load(args.csv)
     hands = sorted({h for h, _ in data})
