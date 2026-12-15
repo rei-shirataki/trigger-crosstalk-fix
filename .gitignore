@@ -7,3 +7,6 @@ TriggerDriftComp/
 # Python
 __pycache__/
 *.pyc
+
+# Claude Code の作業用(ワークツリーなど)
+.claude/
