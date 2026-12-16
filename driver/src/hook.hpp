@@ -41,6 +41,8 @@ namespace tcf_hook {
 struct Env {
   std::function<int(uint64_t)> role_of;           // container -> 1=左 2=右 0=不明
   std::function<void(const std::string&)> log;
+  // 共有メモリに生の値の組を出すたびに呼ぶ(テスト用。共有メモリは Windows にしか無いので)
+  std::function<void(int hand, float raw_x, float raw_y, float trigger)> on_publish;
 };
 
 enum class Kind { Other, JoyX, JoyY, Trigger };
@@ -75,6 +77,8 @@ struct Stats {
   uint64_t resent = 0;        // トリガーなどが後から届いたため、スティックの値を送り直した回数
   uint64_t tracked_sticks = 0;
   uint64_t nonfinite = 0;     // NaN / Inf が届いたので、覚えずに素通しした回数
+  uint64_t tracked_triggers = 0;
+  uint64_t send_failed = 0;   // 補正後の値を元の関数へ渡して失敗した回数(次に届いたときに送り直す)
 };
 
 class Hook {
@@ -200,8 +204,11 @@ class Hook {
     s.corrected = n_corrected_;
     s.resent = n_resent_;
     s.nonfinite = n_nonfinite_;
-    for (auto& kv : comps_)
+    s.send_failed = n_send_failed_;
+    for (auto& kv : comps_) {
       if (kv.second.kind == Kind::JoyX || kv.second.kind == Kind::JoyY) ++s.tracked_sticks;
+      if (kv.second.kind == Kind::Trigger) ++s.tracked_triggers;
+    }
     return s;
   }
 
@@ -213,6 +220,10 @@ class Hook {
     if (s.tracked_sticks == 0)
       return "入力は届いていますが、スティックの部品を1つも捕まえていません。"
              "他のドライバーがフックを差し込む前に部品を作った可能性があります";
+    // トリガーが無いと、ずれ量はいつもトリガー 0 の値になり、補正されない。設定画面にも生の値を出さない
+    if (s.tracked_triggers == 0)
+      return "スティックは捕まえていますが、トリガー(/input/trigger/value)を1つも捕まえていません。"
+             "トリガーの深さが分からないので補正できません";
     return "";
   }
 
@@ -225,9 +236,27 @@ class Hook {
                                          vr::VRInputComponentHandle_t*, vr::EVRScalarType, vr::EVRScalarUnits);
   using UpdateFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, float, double);
 
+  // 1台のコントローラーに joystick と thumbstick の両方があっても混ぜないよう、論理スティックごとに状態を持つ
+  static constexpr int kMaxSticks = 3;
+  static constexpr int kMaxResend = kMaxSticks * 2;
+
   struct Comp {
     uint64_t container;
     Kind kind;
+    int stick = -1;  // JoyX / JoyY のとき、Dev::sticks の何番目か
+  };
+  // スティックの1軸
+  struct Axis {
+    vr::VRInputComponentHandle_t h = vr::k_ulInvalidInputComponentHandle;
+    float raw = 0.0f;
+    bool got = false;         // 生の値を一度でも受け取ったか
+    float sent = 0.0f;        // 最後に SteamVR が受け取った(元の関数が成功した)補正後の値
+    bool sent_ok = false;     // sent が有効か。送るのに失敗したり、素通しの値を渡したりしたら false にして送り直させる
+    uint64_t issued = 0;      // 送ろうとした回数。送った結果を書き戻すとき、もっと新しい値を送ろうとしていないか照合する
+  };
+  struct Stick {
+    std::string name;  // "/input/joystick" など(/x, /y を除いた部分)
+    Axis ax[2];        // x, y
   };
   // 補正は x, y, トリガーの3つの最新の生の値から決まるが、SteamVR には1つずつ届く。
   // 届いた値だけで補正すると、同じフレームで後から届く値が古いまま使われる(Oculus は x, y, トリガーの順で送るので、
@@ -236,22 +265,25 @@ class Hook {
   // 届く順番を決め打ちしないのは、ドライバーごとに順番が違っても同じように効かせるため
   struct Dev {
     float trigger = 0.0f;
-    float raw_x = 0.0f, raw_y = 0.0f;
-    bool got_x = false, got_y = false;
-    vr::VRInputComponentHandle_t h_x = vr::k_ulInvalidInputComponentHandle;
-    vr::VRInputComponentHandle_t h_y = vr::k_ulInvalidInputComponentHandle;
-    float sent_x = 0.0f, sent_y = 0.0f;  // 最後に SteamVR へ渡した値
+    bool got_trigger = false;
+    Stick sticks[kMaxSticks];
+    int n_sticks = 0;
     int hand = 0;  // 0=不明 1=左 2=右
   };
 
-  struct Resend {
+  struct Send {
     vr::VRInputComponentHandle_t handle;
     float value;
+    int stick, axis;
+    uint64_t seq;
   };
   struct Result {
     float value;
+    uint64_t container = 0;
+    bool has_primary = false;  // 届いた値がスティックの軸で、補正後の値を送るとき
+    Send primary{};
     int n = 0;
-    Resend resend[2];
+    Send resend[kMaxResend];
   };
 
   static bool ends_with(const std::string& s, const char* suf) {
@@ -259,10 +291,14 @@ class Hook {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
   }
 
-  static Kind classify(const std::string& name) {
-    if (ends_with(name, "/joystick/x") || ends_with(name, "/thumbstick/x")) return Kind::JoyX;
-    if (ends_with(name, "/joystick/y") || ends_with(name, "/thumbstick/y")) return Kind::JoyY;
-    if (ends_with(name, "/trigger/value")) return Kind::Trigger;
+  // 名前・型・単位で補正に使う部品を選ぶ。名前だけで選ぶと、同じ名前の別の使い方(相対値など)まで補正してしまう
+  static Kind classify(const std::string& name, vr::EVRScalarType type, vr::EVRScalarUnits units) {
+    if (type != vr::VRScalarType_Absolute) return Kind::Other;
+    if (units == vr::VRScalarUnits_NormalizedTwoSided) {
+      if (ends_with(name, "/joystick/x") || ends_with(name, "/thumbstick/x")) return Kind::JoyX;
+      if (ends_with(name, "/joystick/y") || ends_with(name, "/thumbstick/y")) return Kind::JoyY;
+    }
+    if (units == vr::VRScalarUnits_NormalizedOneSided && ends_with(name, "/trigger/value")) return Kind::Trigger;
     return Kind::Other;
   }
 
@@ -283,23 +319,27 @@ class Hook {
 #endif
   }
 
+  // 最初のスティック(先に作られた方)の x, y とトリガーを、3つとも受け取ってからだけ出す。
+  // 受け取っていない値を 0 のまま出すと、トリガーを捕まえられていないのに画面は「生の値が届いている」と扱い、
+  // トリガー 0 のまま測定してしまう(補正を止めて SteamVR の値で測る、という逃げ道も使えなくなる)
   void publish_raw(int hand, const Dev& d) {
+    if ((hand != 1 && hand != 2) || d.n_sticks == 0) return;
+    const Stick& st = d.sticks[0];
+    if (!d.got_trigger || !st.ax[0].got || !st.ax[1].got) return;
+    if (env_.on_publish) env_.on_publish(hand, st.ax[0].raw, st.ax[1].raw, d.trigger);
 #ifdef _WIN32
-    if (!shared_ || (hand != 1 && hand != 2)) return;
+    if (!shared_) return;
     // 別プロセスが読むので、コンパイラに書く順番を入れ替えさせない
     volatile RawShared::Hand& o = shared_->hand[hand - 1];
     const uint32_t s = o.seq & ~1u;
     o.seq = s + 1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    o.raw_x = d.raw_x;
-    o.raw_y = d.raw_y;
+    o.raw_x = st.ax[0].raw;
+    o.raw_y = st.ax[1].raw;
     o.trigger = d.trigger;
     o.tick = GetTickCount64();
     std::atomic_thread_fence(std::memory_order_seq_cst);
     o.seq = s + 2;
-#else
-    (void)hand;
-    (void)d;
 #endif
   }
 
@@ -363,7 +403,7 @@ class Hook {
     Hook& h = instance();
     InFlight g(h);
     const vr::EVRInputError r = h.orig_create_(self, container, name, handle, type, units);
-    if (r == vr::VRInputError_None && handle && name && h.active_.load()) h.on_create(container, name, *handle);
+    if (r == vr::VRInputError_None && handle && name && h.active_.load()) h.on_create(container, name, *handle, type, units);
     return r;
   }
 
@@ -374,27 +414,65 @@ class Hook {
     if (!h.active_.load()) return h.orig_update_(self, handle, value, time_offset);  // 外したあと・差し込み失敗後
     const Result r = h.transform(handle, value);
     const vr::EVRInputError e = h.orig_update_(self, handle, r.value, time_offset);
-    // 元の関数を直接呼ぶので、フックには戻ってこない
-    for (int i = 0; i < r.n; ++i) h.orig_update_(self, r.resend[i].handle, r.resend[i].value, time_offset);
+    if (r.has_primary) h.commit(r.container, r.primary, e == vr::VRInputError_None);
+    // 元の関数を直接呼ぶので、フックには戻ってこない。成功した分だけ「送った」ことにする
+    for (int i = 0; i < r.n; ++i) {
+      const vr::EVRInputError e2 = h.orig_update_(self, r.resend[i].handle, r.resend[i].value, time_offset);
+      h.commit(r.container, r.resend[i], e2 == vr::VRInputError_None);
+    }
     return e;
   }
 
-  void on_create(uint64_t container, const char* name, vr::VRInputComponentHandle_t handle) {
+  void on_create(uint64_t container, const char* name, vr::VRInputComponentHandle_t handle, vr::EVRScalarType type,
+                 vr::EVRScalarUnits units) {
     const std::string n(name);
-    const Kind k = classify(n);
+    Kind k = classify(n, type, units);
     std::string msg;
     {
       std::lock_guard<std::mutex> lk(mu_);
       ++n_create_;
-      comps_[handle] = Comp{container, k};
-      if (k == Kind::JoyX) devs_[container].h_x = handle;
-      if (k == Kind::JoyY) devs_[container].h_y = handle;
+      int stick = -1;
+      if (k == Kind::JoyX || k == Kind::JoyY) {
+        Dev& d = devs_[container];
+        const std::string sn = n.substr(0, n.size() - 2);  // "/x" / "/y" を除く
+        for (int i = 0; i < d.n_sticks; ++i)
+          if (d.sticks[i].name == sn) stick = i;
+        if (stick < 0 && d.n_sticks < kMaxSticks) {
+          stick = d.n_sticks++;
+          d.sticks[stick].name = sn;
+        }
+        if (stick < 0) {
+          k = Kind::Other;  // 1台にスティックがこれより多いことはない。数えきれない分は触らない
+        } else {
+          // 同じ部品が作り直されたら(再接続など)、新しいハンドルに送る
+          Axis& a = d.sticks[stick].ax[k == Kind::JoyX ? 0 : 1];
+          a.h = handle;
+          a.sent_ok = false;
+        }
+      }
+      comps_[handle] = Comp{container, k, stick};
       if (n_create_ <= 64) {
         msg = "component " + n + " container=" + std::to_string(container) +
               (k == Kind::Other ? "" : "  <- 補正に使う");
       }
     }
     if (!msg.empty() && env_.log) env_.log(msg);
+  }
+
+  // 元の関数に渡した結果を書き戻す。成功したら sent を更新し、失敗したら次に送り直させる
+  void commit(uint64_t container, const Send& s, bool ok) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = devs_.find(container);
+    if (it == devs_.end() || s.stick < 0 || s.stick >= it->second.n_sticks) return;  // uninstall で消えた など
+    Axis& a = it->second.sticks[s.stick].ax[s.axis];
+    if (a.issued != s.seq) return;  // その後にもっと新しい値を送ろうとしている
+    if (ok) {
+      a.sent = s.value;
+      a.sent_ok = true;
+    } else {
+      a.sent_ok = false;
+      ++n_send_failed_;
+    }
   }
 
   Result transform(vr::VRInputComponentHandle_t handle, float value) {
@@ -407,26 +485,23 @@ class Hook {
       ++n_update_;
       auto it = comps_.find(handle);
       if (it == comps_.end() || it->second.kind == Kind::Other) return r;
+      comp = it->second;
+      Dev& d = devs_[comp.container];
       // NaN / Inf は覚えない。覚えると、その後に届く正常な値の補正まで NaN になる(補間の添字にも入る)。
       // 届いた値そのものは元のドライバーが出したものなので、そのまま渡す
       if (!std::isfinite(value)) {
         ++n_nonfinite_;
         // SteamVR にはこの値が渡るので、次に補正後の値ができたときに送り直されるようにしておく
-        Dev& d = devs_[it->second.container];
-        if (it->second.kind == Kind::JoyX) d.sent_x = value;
-        if (it->second.kind == Kind::JoyY) d.sent_y = value;
+        if (comp.stick >= 0) d.sticks[comp.stick].ax[comp.kind == Kind::JoyX ? 0 : 1].sent_ok = false;
         return r;
       }
-      comp = it->second;
-      Dev& d = devs_[comp.container];
       if (comp.kind == Kind::Trigger) {
         d.trigger = value;
-      } else if (comp.kind == Kind::JoyX) {
-        d.raw_x = value;
-        d.got_x = true;
+        d.got_trigger = true;
       } else {
-        d.raw_y = value;
-        d.got_y = true;
+        Axis& a = d.sticks[comp.stick].ax[comp.kind == Kind::JoyX ? 0 : 1];
+        a.raw = value;
+        a.got = true;
       }
       hand = d.hand;
     }
@@ -438,24 +513,29 @@ class Hook {
     if (hand == 1 || hand == 2) d.hand = hand;
     publish_raw(hand, d);
     const tcf::HandTable* t = hand == 1 ? &tables_.left : (hand == 2 ? &tables_.right : nullptr);
-    float cx = d.raw_x, cy = d.raw_y;
-    if (enabled_.load() && t && t->valid()) tcf::correct_xy(*t, d.trigger, d.raw_x, d.raw_y, &cx, &cy);
-
-    if (comp.kind == Kind::JoyX) {
-      r.value = cx;
-      if (cx != value) ++n_corrected_;
-    } else if (comp.kind == Kind::JoyY) {
-      r.value = cy;
-      if (cy != value) ++n_corrected_;
+    const bool correct = enabled_.load() && t && t->valid();
+    r.container = comp.container;
+    for (int si = 0; si < d.n_sticks; ++si) {
+      Stick& st = d.sticks[si];
+      if (!st.ax[0].got && !st.ax[1].got) continue;
+      float c[2] = {st.ax[0].raw, st.ax[1].raw};
+      if (correct) tcf::correct_xy(*t, d.trigger, st.ax[0].raw, st.ax[1].raw, &c[0], &c[1]);
+      for (int k = 0; k < 2; ++k) {
+        Axis& a = st.ax[k];
+        if (!a.got || a.h == vr::k_ulInvalidInputComponentHandle) continue;
+        const bool incoming = si == comp.stick && (k == 0) == (comp.kind == Kind::JoyX);
+        if (incoming) {
+          r.value = c[k];
+          if (c[k] != value) ++n_corrected_;
+          r.has_primary = true;
+          r.primary = Send{handle, c[k], si, k, ++a.issued};
+        } else if ((!a.sent_ok || c[k] != a.sent) && r.n < kMaxResend) {
+          // 今届いた軸以外で、SteamVR にある値と変わったもの(前に送るのに失敗したものも)を送り直す
+          r.resend[r.n++] = Send{a.h, c[k], si, k, ++a.issued};
+        }
+      }
     }
-    // 今届いた軸以外で、前に渡した値と変わったものを送り直す
-    if (comp.kind != Kind::JoyX && d.got_x && d.h_x != vr::k_ulInvalidInputComponentHandle && cx != d.sent_x)
-      r.resend[r.n++] = Resend{d.h_x, cx};
-    if (comp.kind != Kind::JoyY && d.got_y && d.h_y != vr::k_ulInvalidInputComponentHandle && cy != d.sent_y)
-      r.resend[r.n++] = Resend{d.h_y, cy};
     n_resent_ += static_cast<uint64_t>(r.n);
-    if (d.got_x) d.sent_x = cx;
-    if (d.got_y) d.sent_y = cy;
     return r;
   }
 
@@ -476,7 +556,7 @@ class Hook {
   tcf::Tables tables_;
   std::unordered_map<vr::VRInputComponentHandle_t, Comp> comps_;
   std::unordered_map<uint64_t, Dev> devs_;
-  uint64_t n_create_ = 0, n_update_ = 0, n_corrected_ = 0, n_resent_ = 0, n_nonfinite_ = 0;
+  uint64_t n_create_ = 0, n_update_ = 0, n_corrected_ = 0, n_resent_ = 0, n_nonfinite_ = 0, n_send_failed_ = 0;
 };
 
 }  // namespace tcf_hook

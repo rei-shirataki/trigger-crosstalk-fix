@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +32,7 @@ class FakeInput : public vr::IVRDriverInput {
   std::map<vr::VRInputComponentHandle_t, float> last;
   vr::VRInputComponentHandle_t next = 1;
   std::mutex mu;
+  std::set<vr::VRInputComponentHandle_t> fail;  // これらのハンドルへの更新は失敗させる(値も受け取らない)
   std::atomic<uint64_t> calls{0};
   std::atomic<float> last_value{0.0f};
 
@@ -51,6 +53,7 @@ class FakeInput : public vr::IVRDriverInput {
   vr::EVRInputError UpdateScalarComponent(vr::VRInputComponentHandle_t h, float v, double) override {
     {
       std::lock_guard<std::mutex> lk(mu);
+      if (fail.count(h)) return vr::VRInputError_InvalidHandle;
       last[h] = v;
     }
     last_value.store(v);
@@ -126,7 +129,13 @@ int main() {
   vr::IVRDriverInput* in = &fake;
 
   tcf_hook::Env env;
-  env.role_of = [](uint64_t c) { return c == 100 ? 1 : (c == 200 ? 2 : 0); };
+  env.role_of = [](uint64_t c) { return c == 100 || c == 500 || c == 600 ? 1 : (c == 200 ? 2 : 0); };
+  int published = 0;
+  float pub[3] = {0, 0, 0};
+  env.on_publish = [&](int, float x, float y, float tr) {
+    ++published;
+    pub[0] = x, pub[1] = y, pub[2] = tr;
+  };
   int logs = 0;
   env.log = [&](const std::string& s) { ++logs; std::printf("   log: %s\n", s.c_str()); };
 
@@ -276,6 +285,81 @@ int main() {
   late.creates = 0;
   late.updates = 500;  // フックより前に作られた部品の更新だけが届いている
   CHECK(!tcf_hook::Hook::diagnose(late).empty(), "更新は届くがスティックを1つも捕まえていなければ警告する");
+
+  // ---- 生の値の公開とスティックの状態 (#20) ----
+  hook.set_tables(t);
+  vr::VRInputComponentHandle_t qx, qy, qt;
+  in->CreateScalarComponent(500, "/input/joystick/x", &qx, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+  in->CreateScalarComponent(500, "/input/joystick/y", &qy, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+  in->CreateScalarComponent(500, "/input/trigger/value", &qt, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+  const int pub0 = published;
+  in->UpdateScalarComponent(qx, 0.5f, 0);
+  in->UpdateScalarComponent(qy, 0.1f, 0);
+  CHECK(published == pub0, "トリガーを受け取るまでは生の値を公開しない(0 のトリガーで測定させない)");
+  in->UpdateScalarComponent(qt, 0.25f, 0);
+  CHECK(published == pub0 + 1 && near(pub[0], 0.5f) && near(pub[1], 0.1f) && near(pub[2], 0.25f),
+        "x, y, トリガーがそろったら、その組を公開する");
+  vr::VRInputComponentHandle_t wx, wt;
+  in->CreateScalarComponent(501, "/input/joystick/x", &wx, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+  in->CreateScalarComponent(501, "/input/trigger/value", &wt, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+  const int pub1 = published;
+  in->UpdateScalarComponent(wx, 0.5f, 0);
+  in->UpdateScalarComponent(wt, 0.5f, 0);
+  CHECK(published == pub1, "y を受け取っていなければ公開しない");
+
+  // 送るのに失敗した値は、同じトリガー値のままでも次に送り直す
+  in->UpdateScalarComponent(qt, 0.0f, 0);
+  in->UpdateScalarComponent(qx, 0.5f, 0);
+  CHECK(near(fake.last[qx], 0.5f), "(トリガー 0 で素通し)");
+  {
+    std::lock_guard<std::mutex> lk(fake.mu);
+    fake.fail.insert(qx);
+  }
+  const uint64_t failed0 = hook.stats().send_failed;
+  in->UpdateScalarComponent(qt, 1.0f, 0);
+  CHECK(near(fake.last[qx], 0.5f) && hook.stats().send_failed == failed0 + 1, "送り直しに失敗したことを数える");
+  {
+    std::lock_guard<std::mutex> lk(fake.mu);
+    fake.fail.clear();
+  }
+  in->UpdateScalarComponent(qt, 1.0f, 0);
+  CHECK(near(fake.last[qx], 0.3f), "失敗した送り直しは、トリガーが同じ値のままでも次に送り直す");
+  const uint64_t resent_q = hook.stats().resent;
+  in->UpdateScalarComponent(qt, 1.0f, 0);
+  CHECK(hook.stats().resent == resent_q, "送れたあとは、同じ値を送り直さない");
+  in->UpdateScalarComponent(qt, 0.0f, 0);
+
+  // 1台に joystick と thumbstick の両方があっても、それぞれ自分の生の値で補正する
+  vr::VRInputComponentHandle_t jx, jy, tx, ty, tt;
+  in->CreateScalarComponent(600, "/input/joystick/x", &jx, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+  in->CreateScalarComponent(600, "/input/joystick/y", &jy, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+  in->CreateScalarComponent(600, "/input/thumbstick/x", &tx, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+  in->CreateScalarComponent(600, "/input/thumbstick/y", &ty, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+  in->CreateScalarComponent(600, "/input/trigger/value", &tt, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+  in->UpdateScalarComponent(jx, 0.5f, 0);
+  in->UpdateScalarComponent(jy, 0.0f, 0);
+  in->UpdateScalarComponent(tx, -0.4f, 0);
+  in->UpdateScalarComponent(ty, 0.0f, 0);
+  in->UpdateScalarComponent(tt, 1.0f, 0);
+  CHECK(near(fake.last[jx], 0.3f) && near(fake.last[tx], -0.6f),
+        "joystick と thumbstick は混ざらない(片方の生の値をもう片方へ送らない)");
+  CHECK(near(fake.last[jy], 0.1f) && near(fake.last[ty], 0.1f), "y もそれぞれ補正する");
+  CHECK(near(pub[0], 0.5f) && near(pub[2], 1.0f), "公開するのは先に作られた方のスティック");
+  in->UpdateScalarComponent(tt, 0.0f, 0);
+
+  // 名前が同じでも、型・単位が違う部品は補正しない
+  vr::VRInputComponentHandle_t rx;
+  in->CreateScalarComponent(500, "/input/joystick/x", &rx, vr::VRScalarType_Relative, vr::VRScalarUnits_NormalizedTwoSided);
+  in->UpdateScalarComponent(qt, 1.0f, 0);
+  in->UpdateScalarComponent(rx, 0.5f, 0);
+  CHECK(near(fake.last[rx], 0.5f), "相対値(Relative)のスティックは補正しない");
+  in->UpdateScalarComponent(qt, 0.0f, 0);
+
+  tcf_hook::Stats notrig{};
+  notrig.updates = 100;
+  notrig.tracked_sticks = 2;
+  CHECK(tcf_hook::Hook::diagnose(notrig).find("トリガー") != std::string::npos,
+        "スティックだけ捕まえてトリガーを捕まえていなければ警告する");
 
   void** vt = *reinterpret_cast<void***>(in);
   CHECK(hook.uninstall(), "uninstall はきれいに外せたら true");
