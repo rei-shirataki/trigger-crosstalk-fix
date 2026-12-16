@@ -196,18 +196,35 @@ int main() {
   in->UpdateScalarComponent(L.jx, 0.5f, 0);
   CHECK(near(fake.last[L.jx], 0.3f), "補正オンに戻すと効く");
 
-  // 張り付き時のデッドゾーン: x と y を合わせて見る。向き (0.6,0.8)、範囲 0.02〜0.10
+  // 張り付き中の握り込み: 張り付いた瞬間の位置を覚えて、そこから握り込みの向きに動いた分を引く。
+  // 向き (0.6,0.8)、幅 0.02〜0.10 → 引ける最大 0.08 × kSqueezeSpan(1.5) = 0.12。トリガー 1.0 のテーブルは (0.2,-0.1)
   tcf::Tables ts;
   tcf::parse_tables("hand left\nbins 2\noff_x 0 0.2\noff_y 0 -0.1\nsat 0.6 0.8 0 0.02 0.10 0\n", ts, &err);
   hook.set_tables(ts);
+  in->UpdateScalarComponent(L.trig, 0.0f, 0);  // いったん離して、前の張り付きの位置を捨てる
+  in->UpdateScalarComponent(L.jx, 0.3f, 0);
+  in->UpdateScalarComponent(L.jy, 0.4f, 0);
+  in->UpdateScalarComponent(L.trig, 1.0f, 0);
+  CHECK(near(fake.last[L.jx], 0.3f - 0.2f) && near(fake.last[L.jy], 0.4f + 0.1f),
+        "倒したまま張り付いた瞬間は、握り込みの分を引かない(値が跳ばない)");
+  in->UpdateScalarComponent(L.trig, 0.0f, 0);
+  in->UpdateScalarComponent(L.jx, 0.0f, 0);
+  in->UpdateScalarComponent(L.jy, 0.0f, 0);
   in->UpdateScalarComponent(L.trig, 1.0f, 0);
   // x を送った時点では y がまだ前の値だが、y が届いたときに x も送り直されるので1フレームで揃う
   in->UpdateScalarComponent(L.jx, 0.6f * 0.07f, 0);
   in->UpdateScalarComponent(L.jy, 0.8f * 0.07f, 0);
-  CHECK(near(fake.last[L.jx], 0.0f) && near(fake.last[L.jy], 0.0f), "張り付き中、握り込みのずれは x も y も消える");
+  CHECK(near(fake.last[L.jx], -0.2f) && near(fake.last[L.jy], 0.1f),
+        "張り付き中、握り込みのずれは x も y も消える(トリガー 1.0 のテーブルの分だけ引く)");
   in->UpdateScalarComponent(L.jy, 0.8f * 0.07f + 0.5f, 0);
-  // y を大きく倒すと線上の位置が範囲を十分超えるので、握り込みの中央値 (0.02+0.10)/2 = 0.06 を引く
-  CHECK(near(fake.last[L.jy], 0.8f * 0.07f + 0.5f - 0.8f * 0.06f, 1e-3f), "大きく倒すと握り込みの中央値を引く");
+  // y を大きく倒すと、握り込みの向きへの動き (0.47) が上限 0.12 を超えるので、0.12 までしか引かない
+  CHECK(near(fake.last[L.jy], 0.8f * 0.07f + 0.5f - 0.8f * 0.12f + 0.1f, 1e-3f), "大きく倒しても、引くのは上限まで");
+  hook.set_enabled(false);
+  in->UpdateScalarComponent(L.jx, 0.6f * 0.07f, 0);
+  hook.set_enabled(true);
+  in->UpdateScalarComponent(L.jy, 0.8f * 0.07f + 0.5f, 0);
+  CHECK(near(fake.last[L.jy], 0.8f * 0.07f + 0.5f + 0.1f, 1e-3f),
+        "補正オフの間に覚えた位置は捨て、オンに戻した瞬間の位置を覚え直す");
 #ifdef _WIN32
   {
     // 設定画面が読む共有メモリに、補正前の値が出ている

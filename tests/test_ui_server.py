@@ -132,6 +132,29 @@ try:
     check(rec.ok and ("left", "circle1") in saved_phases() and not rec.recording,
           "保存に入ったあとは、中断されても保存を最後まで済ませる")
 
+    # 3b. 手順4の案内中の停止: MIN_GUIDED 方向以上測れていればそこまでを保存し、足りなければ中断する
+    def guided_stop(done):
+        rec = us.Recorder(us.STATE.reader, "left", "hold", 30.0, start=False)
+        rec.validate = lambda rows: None
+        th = threading.Thread(target=rec.run)
+        th.start()
+        deadline = time.monotonic() + 10
+        while rec.state != "recording" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)
+        rec.guide.done = list(us.fit.GUIDE_DIRS[:done])
+        res = rec.stop()
+        th.join(10)
+        return rec, res
+
+    rec, res = guided_stop(us.MIN_GUIDED)
+    check(not res and rec.ok and ("left", "hold") in saved_phases() and not rec.recording,
+          f"手順4で {us.MIN_GUIDED} 方向測れたあとの停止は、そこまでを保存する")
+    tcf_common.drop_hand_rows(us.CSV_PATH, "left")
+    rec, res = guided_stop(us.MIN_GUIDED - 1)
+    check(res and not rec.ok and rec.message == "中断しました" and ("left", "hold") not in saved_phases(),
+          "測れた向きが足りないうちの停止は中断し、保存しない")
+
     # 4. 補正を戻すのに失敗しても、録画中のまま残らない (#19)
     us.STATE.reader = FakeReader(raw_ok=False)  # 生の値が無い → 録画中だけ補正を止める
     real_resume = us.resume_enabled

@@ -31,6 +31,11 @@ SAT_MARGIN_LO = 0.005
 SAT_MARGIN_HI = 0.01
 SAT_BLEND = 0.25   # compensate.hpp の kSatBlend
 RIM_START = 0.5    # compensate.hpp の kRimStart
+# 張り付いた瞬間の位置を覚えて引く方式(compensate.hpp の SatState と同じ値)
+SAT_EXIT = 0.98       # kSatExit
+SQUEEZE_SPAN = 1.5    # kSqueezeSpan
+SQUEEZE_RIM_EDGE = 0.9   # kSqueezeRimEdge
+SQUEEZE_RIM_FULL = 0.97  # kSqueezeRimFull
 REACH_BINS = 36
 # これ以上は端で頭打ちしたサンプル。SteamVR に届く値は半径1で頭打ちし、実機の記録では 1.000 ちょうどに並ぶ
 CLIP_R = 0.99
@@ -38,15 +43,29 @@ CLIP_AXIS = 0.98
 TILT_SECTORS = 16
 # 「位置依存は小さい」と言うのに要る、両側で比べられた方向の数(全体の半分)
 TILT_MIN_BOTH = TILT_SECTORS // 2
-# 手順4 hold(途中まで倒して止めたまま、トリガーを引いて戻す)
+# 手順4 hold(倒して止めたまま、トリガーを引いて戻す。端まで倒してもよい)
 HOLD_REST = 0.03     # これ未満はトリガーを離している
 HOLD_ANCHOR = 10     # 往復の前後で、本当の位置を決めるのに使うサンプル数
 HOLD_MOVE = 0.03     # 往復の前後で位置がこれ以上違えば、トリガーにつられて動いたとみなして捨てる
+# 端(ガードに押し当てた位置)では、親指が縁に沿って少し滑りやすい。端では位置の誤差が伸ばされない(R がほぼ 1)ので緩める
+HOLD_MOVE_RIM = 0.06
 # これより中心に近いと、追加のずれを端の量に伸ばすとき(1/R 倍)に、本当の位置の誤差(HOLD_MOVE の半分まで)も伸びる
 HOLD_R_MIN = 0.4
-HOLD_R_MAX = 0.9     # これより外は、ずれで頭打ちする
+# 端まで倒した往復も使う。端では、ずれで外へ押し出された分は頭打ちして見えないが、
+# ドライバーに届くのもその頭打ちした値なので、端の位置で引くべき量はまさにそれになる。
+# 補正前の値は 1 を少し超えることがあるので、少し余裕を持たせる
+HOLD_R_MAX = 1.05
 RING_DIRS = 8        # table.txt に書く方向の数
 HOLD_SAME_DIR = 15   # この角度(度)以内の往復は同じ向きとしてまとめる
+# 設定画面の手順4の案内: 向き(度。上から時計回り)とその矢印、向きのずれの許し(度)、端とみなす倒し具合
+GUIDE_DIRS = (90, 45, 0, 315, 270, 225, 180, 135)
+GUIDE_ARROWS = "↑↗→↘↓↙←↖"
+GUIDE_TOL = 20
+GUIDE_RIM = 0.85
+# 中心での引き切りのずれがこれ未満なら、位置依存のずれを中心のずれの曲線からは作らず、手順4の往復から形を作る
+SHAPE_MIN = 0.02
+# 向きごとの倍率と向きを測るのに使うサンプル: 中心のずれが引き切りのこの割合以上(およそ半分以上引いた)
+SHAPE_USE = 0.5
 # 追加のずれがこれ未満なら ring 行を書かない。位置依存が無ければ、古いドライバーでも読めるテーブルのままにする
 RING_MIN = 0.01
 # 円の記録 (circle0 / circle1) で使うサンプルのトリガーの条件と、要る点の数。
@@ -121,12 +140,55 @@ def stretch_rim(reach, x, y):
 
 
 def correct_sat(z, x, y, ring=None):
-    """張り付き中の補正後の値(compensate.hpp の correct_xy と同じ。[-1,1] への丸めも含む)"""
+    """張り付き中の補正後の値。状態を持たない方式(compensate.hpp の correct_xy に状態を渡さないとき、
+    つまり張り付いた瞬間の位置を覚えない古いドライバーと同じ。[-1,1] への丸めも含む)"""
     sx, sy = sat_offset(z, x, y)
     cx, cy = x - sx, y - sy
     ex, ey = ring_offset(ring, 1.0, cx, cy)
     cx, cy = stretch_rim(z.get("reach"), cx - ex, cy - ey)
     return np.clip(cx, -1, 1), np.clip(cy, -1, 1)
+
+
+def squeeze_dir(z, x, y):
+    """握り込みでずれる向きと、その向きに引ける最大量を1つのベクトルで返す(compensate.hpp の squeeze_dir と同じ)"""
+    span = max(z["hi"] - z["lo"], 0.0) * SQUEEZE_SPAN
+    vx, vy = z["dx"] * span, z["dy"] * span
+    r = math.hypot(x, y)
+    if r > SQUEEZE_RIM_EDGE:
+        ux, uy = x / r, y / r
+        out = vx * ux + vy * uy
+        if out > 0:
+            k = min(1.0, (r - SQUEEZE_RIM_EDGE) / (SQUEEZE_RIM_FULL - SQUEEZE_RIM_EDGE))
+            vx, vy = vx - k * out * ux, vy - k * out * uy
+    return vx, vy
+
+
+class SatState:
+    """張り付いた瞬間の位置を覚えて、握り込みの分を引く(compensate.hpp の SatState / correct_xy と同じ)。
+    1サンプルずつ step に渡す。戻り値は補正後の (x, y)"""
+
+    def __init__(self, table):
+        self.ox, self.oy, self.zone, self.ring = table
+        self.active, self.ax, self.ay = False, 0.0, 0.0
+
+    def step(self, t, x, y):
+        z = self.zone
+        if z:
+            if t >= SAT and not self.active:
+                self.active, self.ax, self.ay = True, x, y
+            elif t < SAT_EXIT:
+                self.active = False
+            if self.active:
+                vx, vy = squeeze_dir(z, x, y)
+                n = math.hypot(vx, vy)
+                if n > 1e-6:
+                    p = ((x - self.ax) * vx + (y - self.ay) * vy) / n
+                    s = min(max(p, 0.0), n)
+                    x, y = x - s * vx / n, y - s * vy / n
+        c = np.linspace(0.0, 1.0, len(self.ox))
+        sx, sy = float(np.interp(t, c, self.ox)), float(np.interp(t, c, self.oy))
+        ex, ey = ring_offset(self.ring, t, x - sx, y - sy)
+        return float(np.clip(x - sx - ex, -1, 1)), float(np.clip(y - sy - ey, -1, 1))
 
 
 def sat_reach(z, bx, by, rim_points=1440, levels=9, ring=None):
@@ -358,7 +420,8 @@ def tilt_check(c0, c1, base, ox, oy, sectors=TILT_SECTORS, zone=None, ring=None)
 def segment_hold(a):
     """hold の記録 a (N,3) を、トリガーの1往復ごとの区間に分ける。
     区間の直前・直後のトリガーを離していたときの位置が、その区間の本当の位置。
-    戻り値: (使える区間のリスト [{"p": (x,y), "s": (M,3)}], 捨てた区間の数)"""
+    戻り値: (使える区間のリスト [{"p": (x,y), "s": (M,3), "rim": bool}], 捨てた区間の数)。
+    "s" は張り付く手前のサンプル。張り付き(握り込み)中は、ドライバーが張り付いた瞬間からの動きで引くので使わない"""
     trig = a[:, 0]
     rest = trig < HOLD_REST
     segs, dropped = [], 0
@@ -387,17 +450,101 @@ def segment_hold(a):
         pa = np.median(after[:, 1:3], axis=0)
         p = (pb + pa) / 2
         r = float(np.hypot(*p))
+        # 端に押し当てていたか。端では、ずれで外へ押し出された分が頭打ちした値が、そのまま届く値になる
+        rim = bool(is_clipped(np.array([[0.0, p[0], p[1]]]))[0])
         # トリガーにつられてスティックが動いた区間と、倒し具合が範囲外の区間は捨てる
-        if np.hypot(*(pb - pa)) > HOLD_MOVE or not (HOLD_R_MIN <= r <= HOLD_R_MAX):
+        if np.hypot(*(pb - pa)) > (HOLD_MOVE_RIM if rim else HOLD_MOVE) or not (HOLD_R_MIN <= r <= HOLD_R_MAX):
             dropped += 1
             continue
-        # 張り付き(握り込み)中と、ずれで端に頭打ちしたサンプルは使わない。頭打ちした分はずれが小さく見えるため
-        use = run[(run[:, 0] < SAT) & ~is_clipped(run)]
-        if len(use) < len(run) // 2:
+        # 途中まで倒した往復では、ずれで端に頭打ちしたサンプルは使わない。頭打ちした分はずれが小さく見え、
+        # それを内側へ比例で伸ばすと引き足りなくなるため。端の往復では頭打ちした値がそのまま届くので使う
+        ok = np.ones(len(run), dtype=bool) if rim else ~is_clipped(run)
+        unsat = run[:, 0] < SAT
+        use = run[unsat & ok]
+        if len(use) < unsat.sum() // 2:
             dropped += 1  # 半分以上が頭打ち。この向きは倒しすぎ
             continue
-        segs.append({"p": (float(p[0]), float(p[1])), "s": use})
+        segs.append({"p": (float(p[0]), float(p[1])), "s": use, "rim": rim})
     return segs, dropped
+
+
+class HoldGuide:
+    """手順4を画面で案内する。矢印の向き(GUIDE_DIRS の順)にスティックを端まで倒し、トリガーを1回引き切って戻すと、
+    その往復を segment_hold と同じ基準で確かめ、使えれば次の向きへ進む。時間を数える必要はない。
+    feed(t, x, y) にサンプルを順に渡す。stage は aim(向きを合わせる)→ pull(引いて戻す)と進む"""
+
+    def __init__(self):
+        self.rows = []
+        self.index = 0        # いま案内している向きの番号
+        self.done = []        # 測れた向き(度)
+        self.stage = "aim"
+        self.note = ""        # 直前の往復が使えなかった理由
+        self._start = 0       # 今の往復の切り出しの始まり(rows の位置)
+        self._count = 0       # 条件を満たしたサンプルが続いた数
+        self._peak = 0.0      # 今の往復のトリガーの最大
+
+    @property
+    def finished(self):
+        return self.index >= len(GUIDE_DIRS)
+
+    @property
+    def target(self):
+        """案内している向き(度)。終わっていれば None"""
+        return None if self.finished else GUIDE_DIRS[self.index]
+
+    def _aimed(self, x, y):
+        if math.hypot(x, y) < GUIDE_RIM:
+            return False
+        diff = (math.degrees(math.atan2(y, x)) - self.target + 180) % 360 - 180
+        return abs(diff) <= GUIDE_TOL
+
+    def feed(self, t, x, y):
+        if self.finished:
+            return
+        self.rows.append((t, x, y))
+        rest = t < HOLD_REST
+        if self.stage == "aim":
+            # 離したまま、向きを合わせて端に当てた状態が HOLD_ANCHOR サンプル続いたら、引いてよい
+            self._count = self._count + 1 if rest and self._aimed(x, y) else 0
+            if self._count >= HOLD_ANCHOR:
+                self.stage, self._start, self._peak, self._count = "pull", len(self.rows) - HOLD_ANCHOR, 0.0, 0
+            return
+        # pull
+        if rest and self._peak < HOLD_REST:
+            # まだ引き始めていない。向きを外したら合わせ直し
+            if not self._aimed(x, y):
+                self.stage, self._count = "aim", 0
+            return
+        self._peak = max(self._peak, t)
+        self._count = self._count + 1 if rest else 0
+        if self._count < HOLD_ANCHOR:
+            return
+        # 戻して HOLD_ANCHOR サンプル待った。この往復を確かめる
+        segs, _ = segment_hold(np.array(self.rows[self._start:]))
+        ok = any(abs((math.degrees(math.atan2(sg["p"][1], sg["p"][0])) - self.target + 180) % 360 - 180)
+                 <= GUIDE_TOL for sg in segs)
+        if ok:
+            self.done.append(self.target)
+            self.index += 1
+            self.note = ""
+        elif self._peak < 0.8:
+            self.note = "トリガーを最後まで引けていません"
+        elif math.hypot(*self.rows[self._start][1:]) < CLIP_R:
+            self.note = "端まで押し当ててください(手前で止めると、引いたときのずれで頭打ちして使えません)"
+        else:
+            self.note = "引いている間にスティックが動いたか、端から離れました"
+        self.stage, self._count = "aim", 0
+
+    def message(self):
+        if self.finished:
+            return "8方向とも測れました"
+        arrow = GUIDE_ARROWS[self.index]
+        head = f"{arrow} {self.index + 1}/{len(GUIDE_DIRS)}: "
+        if self.stage == "aim":
+            body = f"{arrow} の向きにスティックを端まで倒して当てる(トリガーは離す)"
+        else:
+            body = "そのままトリガーを最後まで引いて握り込み、離す"
+        return head + body + (f"(やり直し: {self.note})" if self.note else "")
 
 
 def ring_offset(ring, t, px, py):
@@ -424,65 +571,157 @@ def ring_offset(ring, t, px, py):
     return ex, ey
 
 
+def _seg_extra(s, ox, oy, centers, R):
+    """区間のサンプルごとの追加のずれ e = q - p を、半径 R での量にそろえたもの。戻り値 (t, e: 複素数で x + iy, w)。
+    そろえる前の量は e * w"""
+    a = s["s"]
+    qx = a[:, 1] - np.interp(a[:, 0], centers, ox)
+    qy = a[:, 2] - np.interp(a[:, 0], centers, oy)
+    w = np.maximum(np.minimum(np.hypot(qx, qy), 1.0) / R, 1e-3)
+    return a[:, 0], ((qx - s["p"][0]) + 1j * (qy - s["p"][1])) / w, w
+
+
+def _shape_from_segs(segs, ox, oy, centers, R):
+    """中心ではほとんどずれず形が決まらないとき、手順4の往復からずれの形 s(t)(引き切りで 1)を作る。
+    往復ごとに、トリガー深さ別の中央値を引き切りの向きに射影して引き切りの量で割り、往復の間で中央値を取る"""
+    bins = len(centers)
+    half = 1.5 / (bins - 1)
+    shapes = []
+    for s in segs:
+        if len(s["s"]) < 10:
+            continue
+        t, e, w = _seg_extra(s, ox, oy, centers, R)
+        c = np.full(bins, np.nan, dtype=complex)
+        for k, ct in enumerate(centers):
+            m = np.abs(t - ct) <= half
+            if m.sum() >= 3:
+                c[k] = np.median(e[m].real) + 1j * np.median(e[m].imag)
+        ok = ~np.isnan(c)
+        if ok.sum() < 4 or not ok[-3:].any():
+            continue
+        c = np.interp(centers, centers[ok], c[ok].real) + 1j * np.interp(centers, centers[ok], c[ok].imag)
+        g = c[-1]
+        if abs(g) < SHAPE_MIN:
+            continue
+        shapes.append((c * np.conj(g)).real / abs(g) ** 2)
+    if not shapes:
+        return centers.copy()  # 手がかりが無ければ、トリガーに比例するとみなす
+    out = np.median(np.array(shapes), axis=0)
+    out[0] = 0.0
+    return out
+
+
+def _clip_unit(z):
+    """半径1の円で頭打ちさせる(SteamVR / コントローラーと同じ)。z は x + iy"""
+    r = np.abs(z)
+    return np.where(r > 1, z / np.maximum(r, 1e-9), z)
+
+
+def _extra(zg, p, cc, b):
+    """端に押し当てた本当の位置 p で、全体のずれが cc(t) + zg b(t) のとき、テーブル(cc)で引いたあとに残る追加のずれ。
+    cc は中心のずれ、b はそれを伸ばして回す元の曲線(ふつうは cc と同じ)。
+    頭打ちしなければちょうど zg b(t)。外へ押し出された分は頭打ちするので、その分は小さくなる"""
+    return _clip_unit(p + cc + zg * b) - cc - p
+
+
+def _fit_gain(e, b, rim=None, iters=12):
+    """追加のずれ e(サンプルごと)に合う zg を求める。まず e / b の中央値(頭打ちしなければこれで答え)。
+    端の往復なら rim = (p, cc) を渡す。頭打ちを入れた _extra で少しずつ直し、外れたサンプルは重みを下げる"""
+    z = complex(np.median((e / b).real), np.median((e / b).imag))
+    if rim is None:
+        return z
+    p, cc = rim
+    for _ in range(iters):
+        r = e - _extra(z, p, cc, b)
+        h = 1e-4
+        jr = (_extra(z + h, p, cc, b) - _extra(z, p, cc, b)) / h
+        ji = (_extra(z + 1j * h, p, cc, b) - _extra(z, p, cc, b)) / h
+        w = 1 / np.maximum(1.0, np.abs(r) / 0.02)
+        J = np.stack([np.r_[jr.real, jr.imag], np.r_[ji.real, ji.imag]], axis=1)
+        W = np.r_[w, w]
+        rv = np.r_[r.real, r.imag]
+        A = J.T @ (J * W[:, None]) + 1e-4 * np.eye(2)  # 頭打ちで決まらない向きは動かさない
+        d = np.linalg.solve(A, J.T @ (W * rv))
+        z += complex(d[0], d[1])
+        if abs(complex(d[0], d[1])) < 1e-5:
+            break
+    return z
+
+
 def fit_ring(segs, ox, oy, dirs=RING_DIRS):
     """hold の区間から ring を作る。戻り値: (ring か None, 説明)。
-    各サンプルについて「テーブルで引いたあとの位置 q」と「本当の位置 p」の差 e = q - p が追加のずれ。
-    ドライバーは q の向きと |q| で引くので(w = min(|q|,1)/R)、e を w で割って半径 R での量にそろえてから、
-    区間ごとにトリガー深さ別の中央値を取り、方向は周期補間で dirs 方向に並べる"""
+    トリガーの磁石から漏れる磁場は、スティックをどこに倒してもトリガーと一緒に同じように強くなる。
+    倒した位置で変わるのは、センサーがそれを拾う強さと向きだけ。なので位置 d での追加のずれを、
+    中心のずれの曲線 c(t) を向きごとに伸ばして回したもの e_d(t) = z_d * c(t) とみなす
+    (x + iy の複素数で書くと、z_d の大きさが倍率、偏角が回転)。往復ごとに測るのは z_d の2つの数だけで、
+    c(t) が大きい(半分以上引いた)サンプルから決めるので、引く速さや途中の揺れに左右されにくい。
+    端では外へ押し出された分が頭打ちするので、その頭打ちも入れて合わせ、ring の行にも頭打ちしたあとの量を書く。
+    中心でほとんどずれないときは、c(t) の代わりに往復から作った形 s(t) を使う(z_d が引き切りの追加のずれになる)。
+    e = q - p は「テーブルで引いたあとの位置 q」と「本当の位置 p」の差。ドライバーは q の向きと |q| で引くので
+    (w = min(|q|,1)/R)、e を w で割って半径 R での量にそろえる。方向は周期補間で dirs 方向に並べる"""
     if not segs:
         return None, "使える往復がありません"
     bins = len(ox)
     check_bins(bins)
     centers = np.linspace(0.0, 1.0, bins)
-    half = 1.5 / (bins - 1)
     R = float(np.median([math.hypot(*s["p"]) for s in segs]))
-    curves = []  # (向きの角度, ex の曲線, ey の曲線)
+    center = np.asarray(ox, dtype=float) + 1j * np.asarray(oy, dtype=float)
+    base = center.copy()
+    base[0] = 0.0
+    if abs(base[-1]) < SHAPE_MIN:
+        base = _shape_from_segs(segs, ox, oy, centers, R).astype(complex)
+    # 端に押し当てた往復が多ければ、頭打ちも入れて合わせ、行にも頭打ちしたあとの量を書く。
+    # 途中まで倒した往復では頭打ちしたサンプルを使っていないので入れない(ドライバーは倒し具合に比例させて引くので、
+    # 途中の位置の行に頭打ちの分を入れると、もっと内側では要らない分まで引く)
+    rim_mode = np.mean([s["rim"] for s in segs]) >= 0.5
+    full = abs(base[-1])
+    gains = []  # (向きの角度, z)
     for s in segs:
-        a = s["s"]
-        if len(a) < 10:
+        if len(s["s"]) < 10:
             continue
-        qx = a[:, 1] - np.interp(a[:, 0], centers, ox)
-        qy = a[:, 2] - np.interp(a[:, 0], centers, oy)
-        w = np.maximum(np.minimum(np.hypot(qx, qy), 1.0) / R, 1e-3)
-        ex, ey = (qx - s["p"][0]) / w, (qy - s["p"][1]) / w
-        cx, cy = np.full(bins, np.nan), np.full(bins, np.nan)
-        for b, c in enumerate(centers):
-            m = np.abs(a[:, 0] - c) <= half
-            if m.sum() >= 3:
-                cx[b], cy[b] = np.median(ex[m]), np.median(ey[m])
-        ok = ~np.isnan(cx)
-        if ok.sum() < 4:
-            continue
-        cx = np.interp(centers, centers[ok], cx[ok])
-        cy = np.interp(centers, centers[ok], cy[ok])
-        cx[0] = cy[0] = 0.0  # トリガー 0 ではテーブルと同じく追加も 0
+        t, e, w = _seg_extra(s, ox, oy, centers, R)
+        c = np.interp(t, centers, base.real) + 1j * np.interp(t, centers, base.imag)
+        cc = np.interp(t, centers, center.real) + 1j * np.interp(t, centers, center.imag)
+        m = np.abs(c) >= SHAPE_USE * full
+        if m.sum() < 5:
+            continue  # 半分も引けていない往復
         deg = math.degrees(math.atan2(s["p"][1], s["p"][0])) % 360
-        curves.append((deg, cx, cy))
-    # HOLD_SAME_DIR 度以内の往復は同じ向きとしてまとめる(同じ向きで何度か往復したとき)
-    curves.sort(key=lambda c: c[0])
-    groups = []
-    for c in curves:
-        if groups and c[0] - groups[-1][-1][0] <= HOLD_SAME_DIR:
-            groups[-1].append(c)
+        if rim_mode and s["rim"]:
+            # 頭打ちは、そろえる前の量で起きる
+            gains.append((deg, _fit_gain((e * w)[m], c[m], (complex(*s["p"]), cc[m]))))
         else:
-            groups.append([c])
+            gains.append((deg, _fit_gain(e[m], c[m])))
+    # HOLD_SAME_DIR 度以内の往復は同じ向きとしてまとめる(同じ向きで何度か往復したとき)
+    gains.sort(key=lambda c: c[0])
+    groups = []
+    for g in gains:
+        if groups and g[0] - groups[-1][-1][0] <= HOLD_SAME_DIR:
+            groups[-1].append(g)
+        else:
+            groups.append([g])
     if len(groups) > 1 and groups[0][0][0] + 360 - groups[-1][-1][0] <= HOLD_SAME_DIR:
-        groups[0] = [(c[0] - 360, c[1], c[2]) for c in groups.pop()] + groups[0]  # 0° をまたぐ組
+        groups[0] = [(g[0] - 360, g[1]) for g in groups.pop()] + groups[0]  # 0° をまたぐ組
     if len(groups) < 3:
         return None, f"測れた向きが {len(groups)} つしかありません(3つ以上の向きで記録してください)"
-    ang = np.array([np.mean([c[0] for c in g]) % 360 for g in groups])
+    ang = np.array([np.mean([g[0] for g in grp]) % 360 for grp in groups])
+    z = np.array([complex(np.median([g[1].real for g in grp]), np.median([g[1].imag for g in grp]))
+                  for grp in groups])
     order = np.argsort(ang)
-    ang = ang[order]
+    ang, z = ang[order], z[order]
     if np.diff(np.r_[ang, ang[0] + 360]).max() > 180:
         return None, "測れた向きが片側に寄っています(反対側の向きでも記録してください)"
-    mx = np.array([np.mean([c[1] for c in groups[i]], axis=0) for i in order])  # (向き, bins)
-    my = np.array([np.mean([c[2] for c in groups[i]], axis=0) for i in order])
     out = np.arange(dirs) * 360 / dirs
-    gx = np.array([np.interp(out, ang, mx[:, b], period=360) for b in range(bins)]).T
-    gy = np.array([np.interp(out, ang, my[:, b], period=360) for b in range(bins)]).T
-    ring = {"r": R, "x": gx.tolist(), "y": gy.tolist(), "dirs_measured": len(groups),
-            "max": float(np.hypot(gx, gy).max())}
-    return ring, f"{len(groups)} 方向・{len(curves)} 往復から作りました"
+    zo = np.interp(out, ang, z.real, period=360) + 1j * np.interp(out, ang, z.imag, period=360)
+    if rim_mode:
+        po = R * np.exp(1j * np.radians(out))
+        e = _extra(zo[:, None], po[:, None], center[None, :], base[None, :])  # (dirs, bins)。頭打ちした分まで入る
+        # ドライバーは w = min(|q|,1)/R を掛けて引くので、その分を割っておく(q = p + e)
+        e = e / np.maximum(np.minimum(np.abs(po[:, None] + e), 1.0) / R, 1e-3)
+    else:
+        e = np.outer(zo, base)
+    ring = {"r": R, "x": e.real.tolist(), "y": e.imag.tolist(), "dirs_measured": len(groups),
+            "max": float(np.abs(e).max())}
+    return ring, f"{len(groups)} 方向・{len(gains)} 往復から作りました"
 
 
 def ring_residual(segs, ox, oy, ring):
@@ -690,7 +929,7 @@ def main():
                       f" (比べられた {tilt[1]} 方向、うち両側 {tilt[3]}) → {tilt_verdict(*tilt)}")
         hd = d["hold"]
         if hd:
-            print(f"  手順4(途中まで倒してトリガー): 使えた往復 {hd['segments']}、捨てた往復 {hd['dropped']}。{hd['note']}")
+            print(f"  手順4(倒したままトリガー): 使えた往復 {hd['segments']}、捨てた往復 {hd['dropped']}。{hd['note']}")
             if hd["ring"]:
                 state = "テーブルに書きます" if d["ring"] else f"{RING_MIN} 未満なので書きません"
                 print(f"  位置依存の追加のずれ: 最大 {hd['ring']['max']:.4f}(半径 {hd['ring']['r']:.2f})→ {state}")
