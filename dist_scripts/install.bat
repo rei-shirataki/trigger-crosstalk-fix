@@ -23,6 +23,12 @@ if not exist "!VRPATHREG!" (
   exit /b 1
 )
 "!VRPATHREG!" adddriver "%DRV%" || exit /b 1
+rem 旧名のドライバーが残っていると補正が二重にかかる。パスが分からないので外すのは利用者に任せ、ここでは知らせるだけ
+findstr /i "triggerdriftcomp" "%LOCALAPPDATA%\openvr\openvrpaths.vrpath" >nul 2>&1 && (
+  echo.
+  echo [注意] 旧版 TriggerDriftComp のドライバーが登録されたままです。補正が二重にかかるので、
+  echo        旧版のフォルダの uninstall.bat を実行するか、TriggerCrosstalkFix.exe の登録ボタンで外してください。
+)
 echo.
 echo 登録しました。SteamVR を起動し直してください。
 echo 次に TriggerCrosstalkFix.exe を開いて測定します。

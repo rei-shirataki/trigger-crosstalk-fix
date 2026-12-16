@@ -74,5 +74,36 @@ try:
 finally:
     shutil.rmtree(cfg, ignore_errors=True)
 
+# 改名前の設定フォルダからの引き継ぎ
+base = Path(tempfile.mkdtemp(prefix="tcf_migrate_"))
+try:
+    old, new = base / tc.LEGACY_DIR_NAME, base / tc.APP_DIR_NAME
+    check(not tc.migrate_legacy_dir(old, new) and not new.exists(), "旧フォルダが無ければ何もしない")
+    (old / "sub").mkdir(parents=True)
+    (old / "table.txt").write_text("hand left\n", encoding="utf-8")
+    (old / "sub" / "x.txt").write_text("x", encoding="utf-8")
+    check(tc.migrate_legacy_dir(old, new) and (new / "table.txt").read_text(encoding="utf-8") == "hand left\n"
+          and (new / "sub" / "x.txt").exists(), "新フォルダが無ければ旧フォルダの中身をコピーする")
+    check((old / "table.txt").exists(), "旧フォルダは消さずに残す")
+    check(not any(p.name.startswith(new.name + ".migrating") for p in base.iterdir()), "一時フォルダを残さない")
+    (new / "table.txt").write_text("hand right\n", encoding="utf-8")
+    check(not tc.migrate_legacy_dir(old, new) and (new / "table.txt").read_text(encoding="utf-8") == "hand right\n",
+          "新フォルダがあれば上書きしない")
+
+    saved = {k: os.environ.get(k) for k in ("TCF_DIR", "LOCALAPPDATA")}
+    shutil.rmtree(new)
+    os.environ.pop("TCF_DIR", None)
+    os.environ["LOCALAPPDATA"] = str(base)
+    try:
+        check(tc.config_dir() == new and (new / "table.txt").exists(), "config_dir() を呼ぶと旧フォルダから引き継ぐ")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+finally:
+    shutil.rmtree(base, ignore_errors=True)
+
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)

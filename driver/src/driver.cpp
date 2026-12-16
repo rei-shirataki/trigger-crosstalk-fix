@@ -30,10 +30,35 @@ void log_line(const std::string& s) {
   if (vr::VRDriverLog()) vr::VRDriverLog()->Log(("[TriggerCrosstalkFix] " + s + "\n").c_str());
 }
 
-fs::path config_dir() {
+fs::path config_base() {
   const char* base = std::getenv("LOCALAPPDATA");
   if (!base) base = std::getenv("HOME");
-  return fs::path(base ? base : ".") / "TriggerCrosstalkFix";
+  return fs::path(base ? base : ".");
+}
+
+fs::path config_dir() { return config_base() / "TriggerCrosstalkFix"; }
+
+// 改名前の設定フォルダ。新しいフォルダが無ければ、ここから測定結果を引き継ぐ
+fs::path legacy_config_dir() { return config_base() / "TriggerDriftComp"; }
+
+// 新しいフォルダが無く、古いフォルダがあれば中身ごとコピーする。コピーしたら true。
+// 設定画面(tcf_common.py の migrate_legacy_dir)も同じことをするので、どちらが先に起動しても引き継げる。
+// move にしないのは、旧ドライバーが旧フォルダのファイルを開いていると Windows では失敗するのと、
+// 旧フォルダを退避として残しておきたいから
+bool migrate_legacy_dir(const fs::path& old_dir, const fs::path& new_dir) {
+  std::error_code ec;
+  if (fs::exists(new_dir, ec) || !fs::is_directory(old_dir, ec)) return false;
+  // 一時フォルダへコピーしてから名前を変え、途中で失敗しても半端な新フォルダを残さない
+  fs::path tmp = new_dir;
+  tmp += ".migrating-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  fs::copy(old_dir, tmp, fs::copy_options::recursive, ec);
+  if (!ec) fs::rename(tmp, new_dir, ec);
+  if (ec) {
+    std::error_code ignore;
+    fs::remove_all(tmp, ignore);  // 設定画面が先に作り終えていたなど。そのときは新フォルダをそのまま使う
+    return false;
+  }
+  return true;
 }
 
 bool read_file(const fs::path& p, std::string& out) {
@@ -50,6 +75,9 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   vr::EVRInitError Init(vr::IVRDriverContext* ctx) override {
     VR_INIT_SERVER_DRIVER_CONTEXT(ctx);
     dir_ = config_dir();
+    if (migrate_legacy_dir(legacy_config_dir(), dir_)) {
+      log_line("旧設定フォルダ " + legacy_config_dir().string() + " の中身を引き継ぎました");
+    }
     std::error_code ec;
     fs::create_directories(dir_, ec);
     log_line("起動。設定フォルダ: " + dir_.string());

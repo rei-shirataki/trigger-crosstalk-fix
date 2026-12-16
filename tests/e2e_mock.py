@@ -100,6 +100,19 @@ try:
     check(code == 200 and r.get("already") and len(json.loads(paths.read_text())["external_drivers"]) == 2,
           "もう一度登録しても二重に増えない")
 
+    # 改名前のドライバー(triggerdriftcomp)が残っていると補正が二重にかかるので、登録のときに外す
+    legacy = "C:\\old\\driver\\triggerdriftcomp"
+    data["external_drivers"].append(legacy)
+    paths.write_text(json.dumps(data))
+    d = get("/api/status")["driver"]
+    check(not d["registered"] and d["legacy"] == [legacy], "旧版が残っていれば未登録として扱い、旧版の場所を返す")
+    code, r = post("/api/driver/register", {})
+    ext = json.loads(paths.read_text())["external_drivers"]
+    check(code == 200 and r["removed_legacy"] == [legacy] and legacy not in ext
+          and str(drv.resolve()) in ext and "C:/other" in ext and len(ext) == 2,
+          "登録し直すと旧版だけが外れ、新版と他のドライバーは残る")
+    check(get("/api/status")["driver"]["registered"], "旧版を外したあとは登録済みと判定される")
+
     # セキュリティ: 別オリジン・別Host・JSON以外の POST は拒否
     code, _ = post("/api/enabled", {"enabled": False}, {"Origin": "http://evil.example"})
     check(code == 403, "別オリジンからの POST は 403")

@@ -159,15 +159,25 @@ def steamvr_running():
         return False
 
 
+# 改名前のドライバーのフォルダ名。これが登録されたままだと、新旧の両方が vtable をフックして補正が二重にかかる
+LEGACY_DRIVER_NAME = "triggerdriftcomp"
+
+
+def _legacy_entries(ext):
+    return [e for e in ext if os.path.basename(_norm(e).rstrip("\\/")) == LEGACY_DRIVER_NAME]
+
+
 def driver_status():
     d, why = find_driver_dir()
     pf = openvr_paths_file()
     info = {"dir_found": d is not None, "dir_error": why, "paths_file": pf.exists(), "registered": False,
-            "steamvr_running": steamvr_running()}
+            "legacy": [], "steamvr_running": steamvr_running()}
     if d is not None and pf.exists():
         try:
             ext = _read_paths().get("external_drivers") or []
-            info["registered"] = any(_norm(e) == _norm(d) for e in ext)
+            info["legacy"] = _legacy_entries(ext)
+            # 旧版が残っているうちは未登録として扱い、登録のポップアップで外してもらう
+            info["registered"] = any(_norm(e) == _norm(d) for e in ext) and not info["legacy"]
         except (OSError, ValueError) as e:
             info["dir_error"] = f"openvrpaths.vrpath を読めません: {e}"
     return info
@@ -183,26 +193,34 @@ def register_driver():
         return {"error": "SteamVR をまだ一度も起動していないようです。SteamVR を起動してから、もう一度試してください"}, 409
     d, _ = find_driver_dir()
     pf = openvr_paths_file()
+    legacy = st["legacy"]
     method = None
     try:
         data = _read_paths()
+        has_new = any(_norm(e) == _norm(d) for e in data.get("external_drivers") or [])
         # 公式ツール vrpathreg があればそれを使う(SteamVR の場所は同じファイルの runtime に書いてある)
         if os.name == "nt":
             for rt in data.get("runtime") or []:
                 exe = Path(rt) / "bin" / "win64" / "vrpathreg.exe"
                 if exe.exists():
-                    r = subprocess.run([str(exe), "adddriver", str(d)], capture_output=True, text=True,
-                                       timeout=20, creationflags=0x08000000)
-                    if r.returncode == 0:
+                    cmds = ([] if has_new else [["adddriver", str(d)]]) + [["removedriver", e] for e in legacy]
+                    ok = True
+                    for c in cmds:
+                        r = subprocess.run([str(exe), *c], capture_output=True, text=True,
+                                           timeout=20, creationflags=0x08000000)
+                        ok = ok and r.returncode == 0
+                    if ok and driver_status()["registered"]:
                         method = "vrpathreg"
                     break
-        if method is None:  # vrpathreg が使えないときは、同じ内容を直接書く
+        if method is None:  # vrpathreg が使えない・効かなかったときは、同じ内容を直接書く
             bak = pf.with_name(pf.name + ".bak")
             if not bak.exists():
                 shutil.copy2(pf, bak)
             data = _read_paths()
             ext = data.get("external_drivers") or []
-            ext.append(str(d))
+            ext = [e for e in ext if e not in _legacy_entries(ext)]
+            if not any(_norm(e) == _norm(d) for e in ext):
+                ext.append(str(d))
             data["external_drivers"] = ext
             tmp = pf.with_name(pf.name + ".tmp")
             tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -213,7 +231,7 @@ def register_driver():
     st = driver_status()
     if not st["registered"]:
         return {"error": "登録したはずですが、確認できませんでした。install.bat を試してください"}, 500
-    return {"registered": True, "method": method, "steamvr_running": st["steamvr_running"]}
+    return {"registered": True, "method": method, "removed_legacy": legacy, "steamvr_running": st["steamvr_running"]}
 
 
 # ---------- コントローラー入力 ----------
