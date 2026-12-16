@@ -213,6 +213,22 @@ int main() {
   in->UpdateScalarComponent(L.trig, 0.0f, 0);
   CHECK(hook.stats().resent == resent_still, "補正後の値が変わらなければ送り直さない");
 
+  // NaN / Inf は覚えずに素通しする (#18)。覚えると後の正常な値の補正まで壊れる
+  in->UpdateScalarComponent(L.trig, 1.0f, 0);
+  in->UpdateScalarComponent(L.jx, 0.5f, 0);
+  CHECK(near(fake.last[L.jx], 0.3f), "NaN の前: トリガー全開で補正が効いている");
+  const uint64_t nf_before = hook.stats().nonfinite;
+  in->UpdateScalarComponent(L.trig, std::nanf(""), 0);
+  CHECK(std::isnan(fake.last[L.trig]), "トリガーの NaN は、届いた値そのものを渡す");
+  in->UpdateScalarComponent(L.jx, 0.5f, 0);
+  CHECK(near(fake.last[L.jx], 0.3f), "トリガーの NaN は覚えないので、前のトリガー値で補正を続ける");
+  in->UpdateScalarComponent(L.jx, INFINITY, 0);
+  CHECK(std::isinf(fake.last[L.jx]), "スティックの Inf は、届いた値そのものを渡す");
+  in->UpdateScalarComponent(L.trig, 1.0f, 0);
+  CHECK(near(fake.last[L.jx], 0.3f), "スティックの Inf は覚えないので、送り直しは前の正常な値から作る");
+  CHECK(hook.stats().nonfinite == nf_before + 2, "非有限値の回数が数えられている");
+  in->UpdateScalarComponent(L.trig, 0.0f, 0);
+
   auto s = hook.stats();
   std::printf("   stats: creates=%llu updates=%llu corrected=%llu sticks=%llu\n", (unsigned long long)s.creates,
               (unsigned long long)s.updates, (unsigned long long)s.corrected, (unsigned long long)s.tracked_sticks);

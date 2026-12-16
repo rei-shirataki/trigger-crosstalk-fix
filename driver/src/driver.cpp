@@ -191,7 +191,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     const auto s = tcf_hook::Hook::instance().stats();
     log_line("稼働状況: create=" + std::to_string(s.creates) + " update=" + std::to_string(s.updates) +
              " 補正した回数=" + std::to_string(s.corrected) + " 送り直した回数=" + std::to_string(s.resent) +
-             " スティック軸=" + std::to_string(s.tracked_sticks));
+             " スティック軸=" + std::to_string(s.tracked_sticks) + " 非有限値=" + std::to_string(s.nonfinite));
     if (warn) {
       const std::string w = tcf_hook::Hook::diagnose(s);
       if (!w.empty()) log_line("警告: 1分たっても補正が効いていない可能性があります。" + w);

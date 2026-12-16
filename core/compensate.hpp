@@ -41,11 +41,16 @@
 // テーブルで引く前の生の位置で引かないのは、中心で握り込んだだけのずれ(最大 0.5 近く)を「倒した」と取り違えるため。
 //
 // 未知のキーの行は読み飛ばす。新しい fit.py が書いた行で、古いドライバーがテーブル全体を捨てないようにするため。
+// 知っているキーの行は厳しく読む。数として読めない語・余った語・NaN / Inf・桁外れの値が1つでもあれば、
+// テーブル全体を失敗にする(ドライバーは前に読めたテーブルを使い続ける)。宣言した手には bins / off_x / off_y が要る。
+//
+// 入力(トリガー・スティック)が NaN / Inf のときは補正せず素通しする。NaN が添字の計算に入ると未定義動作になるため。
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -56,6 +61,8 @@ namespace tcf {
 constexpr float kSatTrigger = 0.9995f;
 constexpr float kSatBlend = 0.25f;  // デッドゾーンの外で mid に寄せきるまでの幅
 constexpr float kRimStart = 0.5f;   // これより外側だけを引き伸ばす
+// テーブルに書ける値の絶対値の上限。スティックは [-1,1] なので、ずれ量がこれを超えるのは壊れたファイル
+constexpr float kMaxAbsValue = 2.0f;
 
 struct SatZone {
   bool valid = false;
@@ -72,7 +79,7 @@ inline float sat_shift(const SatZone& z, float p) {
 
 // 外周の引き伸ばし。reach が無ければ何もしない
 inline void stretch_rim(const std::vector<float>& reach, float* x, float* y) {
-  if (reach.size() < 4) return;
+  if (reach.size() < 4 || !std::isfinite(*x) || !std::isfinite(*y)) return;
   const float r = std::hypot(*x, *y);
   if (r <= kRimStart) return;
   const float two_pi = 6.28318530718f;
@@ -111,10 +118,11 @@ struct Tables {
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-// トリガー t(0..1) でのずれ量を線形補間で返す。v から n 個を等間隔の表として読む
+// トリガー t(0..1) でのずれ量を線形補間で返す。v から n 個を等間隔の表として読む。
+// t が NaN なら 0 とみなす(clampf は NaN をそのまま返し、下の整数への変換が未定義動作になる)
 inline float lookup_n(const float* v, size_t n, float t) {
   if (n < 2) return 0.0f;
-  t = clampf(t, 0.0f, 1.0f);
+  t = t > 0.0f ? clampf(t, 0.0f, 1.0f) : 0.0f;
   const float pos = t * static_cast<float>(n - 1);
   size_t i = static_cast<size_t>(pos);
   if (i >= n - 1) return v[n - 1];
@@ -127,7 +135,7 @@ inline float lookup(const std::vector<float>& off, float t) { return lookup_n(of
 // 位置 (px,py)・トリガー t での ring の追加のずれ。ring が無ければ 0
 inline void ring_offset(const Ring& g, size_t bins, float t, float px, float py, float* ex, float* ey) {
   *ex = *ey = 0;
-  if (!g.valid(bins)) return;
+  if (!g.valid(bins) || !std::isfinite(px) || !std::isfinite(py)) return;
   const float r = std::hypot(px, py);
   if (r <= 0) return;
   const float w = std::min(r, 1.0f) / g.r;
@@ -144,15 +152,16 @@ inline void ring_offset(const Ring& g, size_t bins, float t, float px, float py,
   *ey = w * (row(g.y, i) * (1 - f) + row(g.y, j) * f);
 }
 
-// 1軸分の補正。テーブルが無効なら何もしない
+// 1軸分の補正。テーブルが無効か、入力が NaN / Inf なら何もしない
 inline float correct_axis(const std::vector<float>& off, float trigger, float raw) {
-  if (off.size() < 2) return raw;
+  if (off.size() < 2 || !std::isfinite(trigger) || !std::isfinite(raw)) return raw;
   return clampf(raw - lookup(off, trigger), -1.0f, 1.0f);
 }
 
-// 2軸まとめての補正。張り付き中で sat があればデッドゾーン、それ以外はテーブル
+// 2軸まとめての補正。張り付き中で sat があればデッドゾーン、それ以外はテーブル。
+// テーブルが無効か、入力のどれかが NaN / Inf なら素通し
 inline void correct_xy(const HandTable& t, float trigger, float x, float y, float* ox, float* oy) {
-  if (!t.valid()) {
+  if (!t.valid() || !std::isfinite(trigger) || !std::isfinite(x) || !std::isfinite(y)) {
     *ox = x;
     *oy = y;
     return;
@@ -180,17 +189,70 @@ inline void correct_xy(const HandTable& t, float trigger, float x, float y, floa
   *oy = clampf(y - sy - ey, -1.0f, 1.0f);
 }
 
-// テキストからテーブルを読む。失敗したら false とエラー文
+// 1語を有限の数として読む。"0.1abc" のような余りのある語、NaN / Inf、float に収まらない値は受け付けない。
+// 小数点の書き方がプロセスのロケールで変わらないよう classic で読む
+inline bool parse_float(const std::string& tok, float* out) {
+  std::istringstream s(tok);
+  s.imbue(std::locale::classic());
+  float v = 0;
+  if (!(s >> v) || s.peek() != std::char_traits<char>::eof() || !std::isfinite(v)) return false;
+  *out = v;
+  return true;
+}
+
+inline bool parse_long(const std::string& tok, long* out) {
+  std::istringstream s(tok);
+  s.imbue(std::locale::classic());
+  long v = 0;
+  if (!(s >> v) || s.peek() != std::char_traits<char>::eof()) return false;
+  *out = v;
+  return true;
+}
+
+// 行の残りの語をすべて数として読む。数でない語が1つでもあれば false
+inline bool parse_floats(std::istringstream& ls, std::vector<float>& v) {
+  std::string tok;
+  float x;
+  while (ls >> tok) {
+    if (!parse_float(tok, &x)) return false;
+    v.push_back(x);
+  }
+  return true;
+}
+
+inline bool all_within(const std::vector<float>& v, float lim) {
+  for (float x : v)
+    if (!(std::fabs(x) <= lim)) return false;
+  return true;
+}
+
+// テキストからテーブルを読む。失敗したら false とエラー文(out は変えない)
 inline bool parse_tables(const std::string& text, Tables& out, std::string* err = nullptr) {
   Tables t;
   HandTable* cur = nullptr;
   size_t expected_bins = 0;
+  bool seen[2] = {false, false};
   std::istringstream in(text);
   std::string line;
   int lineno = 0;
   auto fail = [&](const std::string& m) {
     if (err) *err = "line " + std::to_string(lineno) + ": " + m;
     return false;
+  };
+  auto hand_name = [&](const HandTable* h) { return std::string(h == &t.left ? "left" : "right"); };
+  // 宣言した手のブロックがそろっているか。そろっていない手は、無いものとして扱わずに全体を失敗にする
+  // (片方の手だけ書き途中のファイルで、前のテーブルを捨てないように)
+  auto finish_hand = [&]() {
+    if (!cur) return true;
+    if (expected_bins == 0) return fail(hand_name(cur) + " に bins が無い");
+    if (cur->off_x.size() != expected_bins || cur->off_y.size() != expected_bins)
+      return fail(hand_name(cur) + " の off_x / off_y が無いか、要素数が bins と違う");
+    return true;
+  };
+  // 行の残りに語が無いか(既知のキーで、決まった数より多く書かれていたら壊れたファイル)
+  auto rest_empty = [](std::istringstream& ls) {
+    std::string extra;
+    return !(ls >> extra);
   };
   while (std::getline(in, line)) {
     ++lineno;
@@ -200,32 +262,44 @@ inline bool parse_tables(const std::string& text, Tables& out, std::string* err 
     std::string key;
     if (!(ls >> key)) continue;
     if (key == "hand") {
+      if (!finish_hand()) return false;
       std::string which;
       ls >> which;
       if (which == "left") cur = &t.left;
       else if (which == "right") cur = &t.right;
       else return fail("hand は left か right");
+      if (!rest_empty(ls)) return fail("hand の後ろに余計な語がある");
+      bool& s = seen[cur == &t.left ? 0 : 1];
+      if (s) return fail("hand " + which + " が2回ある");
+      s = true;
       expected_bins = 0;
     } else if (key == "bins") {
       if (!cur) return fail("bins の前に hand が必要");
+      std::string tok;
       long n = 0;
-      ls >> n;
+      if (!(ls >> tok) || !parse_long(tok, &n) || !rest_empty(ls)) return fail("bins は整数1つ");
       if (n < 2 || n > 1024) return fail("bins は 2..1024");
+      if (expected_bins != 0 && expected_bins != static_cast<size_t>(n)) return fail("bins が2回あり、値が違う");
       expected_bins = static_cast<size_t>(n);
     } else if (key == "off_x" || key == "off_y") {
       if (!cur) return fail("off の前に hand が必要");
       if (expected_bins == 0) return fail("off の前に bins が必要");
       std::vector<float> v;
-      float x;
-      while (ls >> x) v.push_back(x);
+      if (!parse_floats(ls, v)) return fail(key + " に数でない語がある(NaN / Inf も不可)");
       if (v.size() != expected_bins) return fail(key + " の要素数が bins と違う");
+      if (!all_within(v, kMaxAbsValue)) return fail(key + " の値が範囲外");
       (key == "off_x" ? cur->off_x : cur->off_y) = std::move(v);
     } else if (key == "sat") {
       if (!cur) return fail("sat の前に hand が必要");
+      std::vector<float> v;
+      if (!parse_floats(ls, v) || (v.size() != 6 && v.size() != 7)) return fail("sat は dx dy c lo hi qo [mid]");
+      if (!all_within(v, kMaxAbsValue)) return fail("sat の値が範囲外");
       SatZone z;
-      if (!(ls >> z.dx >> z.dy >> z.c >> z.lo >> z.hi >> z.qo)) return fail("sat は dx dy c lo hi qo [mid]");
+      z.dx = v[0], z.dy = v[1], z.c = v[2], z.lo = v[3], z.hi = v[4], z.qo = v[5];
+      // 向きは単位ベクトル(fit.py は小数5桁で書くので、その丸めの分は許す)
+      if (std::fabs(std::hypot(z.dx, z.dy) - 1.0f) > 0.01f) return fail("sat の向き (dx,dy) の長さが 1 でない");
       if (z.lo > z.hi) return fail("sat の lo が hi より大きい");
-      if (!(ls >> z.mid)) z.mid = (z.lo + z.hi) / 2;  // mid が無い古い形式
+      z.mid = v.size() == 7 ? v[6] : (z.lo + z.hi) / 2;  // mid が無い古い形式
       z.mid = clampf(z.mid, z.lo, z.hi);
       z.reach = cur->sat.reach;  // reach が先に書かれていても失わない
       z.valid = true;
@@ -233,31 +307,37 @@ inline bool parse_tables(const std::string& text, Tables& out, std::string* err 
     } else if (key == "reach") {
       if (!cur) return fail("reach の前に hand が必要");
       std::vector<float> v;
-      float r;
-      while (ls >> r) v.push_back(r);
-      if (v.size() < 4) return fail("reach は4つ以上");
+      if (!parse_floats(ls, v)) return fail("reach に数でない語がある(NaN / Inf も不可)");
+      if (v.size() < 4 || v.size() > 1024) return fail("reach は4〜1024個");
       for (float q : v)
-        if (!(q > 0.0f)) return fail("reach は正の数");
+        if (!(q > 0.0f && q <= kMaxAbsValue)) return fail("reach は正の数");
       cur->sat.reach = std::move(v);
     } else if (key == "ring") {
       if (!cur) return fail("ring の前に hand が必要");
+      std::string rt, nt;
+      float r = 0;
       long n = 0;
-      if (!(ls >> cur->ring.r >> n) || !(cur->ring.r > 0) || n < 3 || n > 360) return fail("ring は 半径(>0) 方向数(3..360)");
+      if (!(ls >> rt >> nt) || !parse_float(rt, &r) || !parse_long(nt, &n) || !rest_empty(ls) || !(r > 0) ||
+          r > kMaxAbsValue || n < 3 || n > 360)
+        return fail("ring は 半径(>0) 方向数(3..360)");
+      cur->ring.r = r;
       cur->ring.dirs = static_cast<size_t>(n);
     } else if (key == "ring_x" || key == "ring_y") {
       if (!cur) return fail("ring_x/ring_y の前に hand が必要");
       std::vector<float> v;
-      float x;
-      while (ls >> x) v.push_back(x);
+      if (!parse_floats(ls, v)) return fail(key + " に数でない語がある(NaN / Inf も不可)");
+      if (!all_within(v, kMaxAbsValue)) return fail(key + " の値が範囲外");
       (key == "ring_x" ? cur->ring.x : cur->ring.y) = std::move(v);
     }
     // それ以外の未知のキーは読み飛ばす(冒頭の説明)
   }
+  ++lineno;  // 最後の手の不足は「ファイルの終わり」で報告する
+  if (!finish_hand()) return false;
   // ring は行の順番によらず、そろってから要素数を確かめる。合わなければ ring だけでなく全体を失敗にする
   for (HandTable* h : {&t.left, &t.right}) {
     const Ring& g = h->ring;
     if ((g.dirs || !g.x.empty() || !g.y.empty()) && !g.valid(h->off_x.size())) {
-      if (err) *err = std::string(h == &t.left ? "left" : "right") + " の ring の要素数が 方向数×bins と違う";
+      if (err) *err = hand_name(h) + " の ring の要素数が 方向数×bins と違う";
       return false;
     }
   }

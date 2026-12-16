@@ -9,6 +9,7 @@
 #include <openvr_driver.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -65,6 +66,7 @@ struct Stats {
   uint64_t corrected = 0;     // 実際に値を変えた回数
   uint64_t resent = 0;        // トリガーなどが後から届いたため、スティックの値を送り直した回数
   uint64_t tracked_sticks = 0;
+  uint64_t nonfinite = 0;     // NaN / Inf が届いたので、覚えずに素通しした回数
 };
 
 class Hook {
@@ -115,6 +117,7 @@ class Hook {
     s.updates = n_update_;
     s.corrected = n_corrected_;
     s.resent = n_resent_;
+    s.nonfinite = n_nonfinite_;
     for (auto& kv : comps_)
       if (kv.second.kind == Kind::JoyX || kv.second.kind == Kind::JoyY) ++s.tracked_sticks;
     return s;
@@ -283,6 +286,16 @@ class Hook {
       ++n_update_;
       auto it = comps_.find(handle);
       if (it == comps_.end() || it->second.kind == Kind::Other) return r;
+      // NaN / Inf は覚えない。覚えると、その後に届く正常な値の補正まで NaN になる(補間の添字にも入る)。
+      // 届いた値そのものは元のドライバーが出したものなので、そのまま渡す
+      if (!std::isfinite(value)) {
+        ++n_nonfinite_;
+        // SteamVR にはこの値が渡るので、次に補正後の値ができたときに送り直されるようにしておく
+        Dev& d = devs_[it->second.container];
+        if (it->second.kind == Kind::JoyX) d.sent_x = value;
+        if (it->second.kind == Kind::JoyY) d.sent_y = value;
+        return r;
+      }
       comp = it->second;
       Dev& d = devs_[comp.container];
       if (comp.kind == Kind::Trigger) {
@@ -337,7 +350,7 @@ class Hook {
   tcf::Tables tables_;
   std::unordered_map<vr::VRInputComponentHandle_t, Comp> comps_;
   std::unordered_map<uint64_t, Dev> devs_;
-  uint64_t n_create_ = 0, n_update_ = 0, n_corrected_ = 0, n_resent_ = 0;
+  uint64_t n_create_ = 0, n_update_ = 0, n_corrected_ = 0, n_resent_ = 0, n_nonfinite_ = 0;
 };
 
 }  // namespace tcf_hook
