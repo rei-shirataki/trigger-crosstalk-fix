@@ -8,6 +8,9 @@
 //   off_y 0.000 0.000 ...
 //   sat 0.79 0.61 0.000 0.020 0.140 -0.004 0.08   (省略可。dx dy c lo hi qo [mid])
 //   reach 0.98 0.95 ...                         (省略可。sat があるときの方向ごとの届く範囲)
+//   ring 0.55 8                                 (省略可。位置依存の追加のずれ。半径 R と方向の数 A)
+//   ring_x ...  (A×bins 個。方向 a のトリガー i が a*bins+i 番目)
+//   ring_y ...
 //   hand right
 //   ...
 //
@@ -27,6 +30,17 @@
 // reach[i] は、記録した範囲で一番強く握り込んでも、角度 2πi/n の向きにどこまで届くか(fit.py が計算)。
 // 倒し具合 kRimStart より外側を、その向きの reach が 1.0 になるよう引き伸ばし、どの向きでも端まで届くようにする。
 // 内側は変えないので、細かい操作の感度は変わらない。
+//
+// ring は倒した位置でずれ量が変わる分(fit.py が手順4 hold の記録から作る)。
+// テーブルで引いたあとの位置 p の向きと、トリガー深さで追加のずれ E を引く:
+//   補正後 = p - w·E(t, p の向き)    w = min(|p|, 1)/R
+// 方向は周期的に線形補間し、半径は中心(テーブルだけで合う)からの距離に比例させる。測るのは半径 R だけなので、
+// R より外も同じ比例で伸ばす。R で止めると、ずれが倒した量に比例する場合に端で取り残しが出る。
+// 1 で止めるのは、それより外の生の値は頭打ちしていて、伸ばしても意味がないため。
+// 張り付き中は、デッドゾーンで戻した位置に対してトリガー 1.0 の E を引く。
+// テーブルで引く前の生の位置で引かないのは、中心で握り込んだだけのずれ(最大 0.5 近く)を「倒した」と取り違えるため。
+//
+// 未知のキーの行は読み飛ばす。新しい fit.py が書いた行で、古いドライバーがテーブル全体を捨てないようにするため。
 #pragma once
 
 #include <algorithm>
@@ -75,10 +89,18 @@ inline void stretch_rim(const std::vector<float>& reach, float* x, float* y) {
   *y *= r2 / r;
 }
 
+struct Ring {
+  float r = 0;
+  size_t dirs = 0;
+  std::vector<float> x, y;  // dirs × bins
+  bool valid(size_t bins) const { return r > 0 && dirs >= 3 && x.size() == dirs * bins && y.size() == dirs * bins; }
+};
+
 struct HandTable {
   std::vector<float> off_x;
   std::vector<float> off_y;
   SatZone sat;
+  Ring ring;
   bool valid() const { return off_x.size() >= 2 && off_x.size() == off_y.size(); }
 };
 
@@ -89,15 +111,37 @@ struct Tables {
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-// トリガー t(0..1) でのずれ量を線形補間で返す
-inline float lookup(const std::vector<float>& off, float t) {
-  if (off.size() < 2) return 0.0f;
+// トリガー t(0..1) でのずれ量を線形補間で返す。v から n 個を等間隔の表として読む
+inline float lookup_n(const float* v, size_t n, float t) {
+  if (n < 2) return 0.0f;
   t = clampf(t, 0.0f, 1.0f);
-  const float pos = t * static_cast<float>(off.size() - 1);
+  const float pos = t * static_cast<float>(n - 1);
   size_t i = static_cast<size_t>(pos);
-  if (i >= off.size() - 1) return off.back();
+  if (i >= n - 1) return v[n - 1];
   const float f = pos - static_cast<float>(i);
-  return off[i] + (off[i + 1] - off[i]) * f;
+  return v[i] + (v[i + 1] - v[i]) * f;
+}
+
+inline float lookup(const std::vector<float>& off, float t) { return lookup_n(off.data(), off.size(), t); }
+
+// 位置 (px,py)・トリガー t での ring の追加のずれ。ring が無ければ 0
+inline void ring_offset(const Ring& g, size_t bins, float t, float px, float py, float* ex, float* ey) {
+  *ex = *ey = 0;
+  if (!g.valid(bins)) return;
+  const float r = std::hypot(px, py);
+  if (r <= 0) return;
+  const float w = std::min(r, 1.0f) / g.r;
+  const float two_pi = 6.28318530718f;
+  float a = std::atan2(py, px);
+  if (a < 0) a += two_pi;
+  const float pos = a / two_pi * static_cast<float>(g.dirs);
+  const size_t i = static_cast<size_t>(pos) % g.dirs;
+  const size_t j = (i + 1) % g.dirs;
+  const float f = pos - std::floor(pos);
+  // ドライバーでは入力のたびに呼ばれるので、行を切り出したコピーは作らない
+  auto row = [&](const std::vector<float>& v, size_t d) { return lookup_n(v.data() + d * bins, bins, t); };
+  *ex = w * (row(g.x, i) * (1 - f) + row(g.x, j) * f);
+  *ey = w * (row(g.y, i) * (1 - f) + row(g.y, j) * f);
 }
 
 // 1軸分の補正。テーブルが無効なら何もしない
@@ -113,12 +157,16 @@ inline void correct_xy(const HandTable& t, float trigger, float x, float y, floa
     *oy = y;
     return;
   }
-  float sx, sy;
+  float sx, sy, ex, ey;
+  const size_t bins = t.off_x.size();
   if (t.sat.valid && trigger >= kSatTrigger) {
     const SatZone& z = t.sat;
     const float s = sat_shift(z, x * z.dx + y * z.dy - z.c);
     float cx = x - (s * z.dx - z.qo * z.dy);
     float cy = y - (s * z.dy + z.qo * z.dx);
+    ring_offset(t.ring, bins, 1.0f, cx, cy, &ex, &ey);
+    cx -= ex;
+    cy -= ey;
     stretch_rim(z.reach, &cx, &cy);
     *ox = clampf(cx, -1.0f, 1.0f);
     *oy = clampf(cy, -1.0f, 1.0f);
@@ -127,8 +175,9 @@ inline void correct_xy(const HandTable& t, float trigger, float x, float y, floa
     sx = lookup(t.off_x, trigger);
     sy = lookup(t.off_y, trigger);
   }
-  *ox = clampf(x - sx, -1.0f, 1.0f);
-  *oy = clampf(y - sy, -1.0f, 1.0f);
+  ring_offset(t.ring, bins, trigger, x - sx, y - sy, &ex, &ey);
+  *ox = clampf(x - sx - ex, -1.0f, 1.0f);
+  *oy = clampf(y - sy - ey, -1.0f, 1.0f);
 }
 
 // テキストからテーブルを読む。失敗したら false とエラー文
@@ -190,8 +239,26 @@ inline bool parse_tables(const std::string& text, Tables& out, std::string* err 
       for (float q : v)
         if (!(q > 0.0f)) return fail("reach は正の数");
       cur->sat.reach = std::move(v);
-    } else {
-      return fail("未知のキー: " + key);
+    } else if (key == "ring") {
+      if (!cur) return fail("ring の前に hand が必要");
+      long n = 0;
+      if (!(ls >> cur->ring.r >> n) || !(cur->ring.r > 0) || n < 3 || n > 360) return fail("ring は 半径(>0) 方向数(3..360)");
+      cur->ring.dirs = static_cast<size_t>(n);
+    } else if (key == "ring_x" || key == "ring_y") {
+      if (!cur) return fail("ring_x/ring_y の前に hand が必要");
+      std::vector<float> v;
+      float x;
+      while (ls >> x) v.push_back(x);
+      (key == "ring_x" ? cur->ring.x : cur->ring.y) = std::move(v);
+    }
+    // それ以外の未知のキーは読み飛ばす(冒頭の説明)
+  }
+  // ring は行の順番によらず、そろってから要素数を確かめる。合わなければ ring だけでなく全体を失敗にする
+  for (HandTable* h : {&t.left, &t.right}) {
+    const Ring& g = h->ring;
+    if ((g.dirs || !g.x.empty() || !g.y.empty()) && !g.valid(h->off_x.size())) {
+      if (err) *err = std::string(h == &t.left ? "left" : "right") + " の ring の要素数が 方向数×bins と違う";
+      return false;
     }
   }
   out = std::move(t);

@@ -133,6 +133,7 @@ RAW_HAND_FMT = "<fffIQ"
 RAW_FMT = RAW_HEAD_FMT + RAW_HAND_FMT[1:] * 2
 RAW_MAGIC = 0x52434454
 RAW_SEQLOCK_VERSION = 2  # これ以上のドライバーは seq を奇数=書き込み中、偶数=書き終わり として使う
+RAW_RING_VERSION = 3  # これ以上のドライバーは table.txt の ring 行(位置依存の追加のずれ)を読める
 RAW_FRESH_MS = 500  # これより古い値は使わない(SteamVR が止まった、コントローラーが寝た など)
 
 
@@ -165,6 +166,13 @@ class RawShm:
             if not seqlock or struct.unpack_from("<I", self.mm, seq_off)[0] == s1 == v[3]:
                 return v
         return None  # 書き込みとぶつかり続けた。次の周期で読み直せばよい
+
+    def version(self):
+        """動いているドライバーの共有メモリの version。ドライバーが無ければ None"""
+        if self.mm is None:
+            return None
+        magic, version = struct.unpack_from(RAW_HEAD_FMT, self.mm, 0)
+        return version if magic == RAW_MAGIC else None
 
     def get(self, hand):
         """(raw_x, raw_y, trigger) か None"""

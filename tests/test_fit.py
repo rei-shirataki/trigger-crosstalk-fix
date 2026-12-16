@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""tools/fit.py の位置依存の確認(tilt_check)のテスト。
+"""tools/fit.py の位置依存まわりのテスト。
 
-端で半径1に頭打ちするだけでは「位置依存あり」と言わず、本物の位置依存は見つけることを確かめる。"""
+- 位置依存の確認(tilt_check): 端で半径1に頭打ちするだけでは「位置依存あり」と言わず、本物の位置依存は見つけるか
+- 手順4 hold から作る追加のずれ(ring): 往復の切り出し、作らない条件、位置依存が無いときに書かないか"""
 import math
 import sys
 from pathlib import Path
@@ -109,6 +110,77 @@ check(res is not None and res[1] == 0 and "判定できません" in fit.tilt_ve
 # 6. 円の記録が少なすぎれば None
 check(fit.tilt_check(circle(0.0, 1.0, none)[:20], circle(TRIG, 1.0, additive), (0, 0), ox, oy) is None,
       "記録が足りなければ None")
+
+
+
+# ---------- 手順4 hold と ring ----------
+def hold_rec(angles_deg, drift_fn, radius=0.5, move=None):
+    """各向きに radius だけ倒して止め、トリガーを1往復させた記録。move: その番号の往復の後で位置を少し動かす"""
+    rows = []
+    for k, deg in enumerate(angles_deg):
+        a = math.radians(deg)
+        px, py = radius * math.cos(a), radius * math.sin(a)
+        for i in range(30 + 200 + 30):
+            if move == k and i >= 130:
+                px2, py2 = px + 0.06, py  # 引いている途中でトリガーにつられて親指が動き、そのまま戻らなかった
+            else:
+                px2, py2 = px, py
+            u = (i - 30) / 199
+            tr = 0.0 if i < 30 or i >= 230 else 0.5 - 0.5 * math.cos(2 * math.pi * u)
+            dx, dy = drift_fn(tr, px2, py2)
+            rows.append((tr, px2 + dx, py2 + dy))
+    return np.array(rows)
+
+
+def lin_drift(tr, x, y):
+    """テーブル(ox,oy)と同じ形のずれ DRIFT·t に、右に倒すほど大きくなる位置依存を掛けたもの"""
+    return DRIFT[0] * tr * (1 + 0.6 * x), DRIFT[1] * tr * (1 + 0.6 * x)
+
+
+def flat_drift(tr, x, y):
+    return DRIFT[0] * tr, DRIFT[1] * tr
+
+
+EIGHT = [0, 45, 90, 135, 180, 225, 270, 315]
+segs, dropped = fit.segment_hold(hold_rec(EIGHT, lin_drift))
+check(len(segs) == 8 and dropped == 0, f"8 往復をすべて切り出せる ({len(segs)} 使えた / {dropped} 捨てた)")
+segs, dropped = fit.segment_hold(hold_rec(EIGHT, lin_drift, move=3))
+check(len(segs) == 7 and dropped == 1, "往復の前後で位置が動いた往復は捨てる")
+segs, dropped = fit.segment_hold(hold_rec(EIGHT, lin_drift, radius=0.1))
+check(len(segs) == 0 and dropped == 8, "ほとんど倒していない往復は捨てる")
+
+ring, note = fit.fit_ring(fit.segment_hold(hold_rec(EIGHT, lin_drift))[0], ox, oy)
+before, after = fit.ring_residual(fit.segment_hold(hold_rec(EIGHT, lin_drift))[0], ox, oy, ring)
+check(ring is not None and after < 0.01 and after < before * 0.2,
+      f"位置依存を推定して消せる: 倒した位置での残り {before:.4f} → {after:.4f} ({note})")
+# 0.8 まで倒すと、ずれの向き(約 -55°)では生の値が 1 を超えて頭打ちする。頭打ちした分を使うと、
+# 位置依存が無いのに「その向きはずれが小さい」と見えてしまう
+segs, dropped = fit.segment_hold(hold_rec(EIGHT, flat_drift, radius=0.8))
+ring, note = fit.fit_ring(segs, ox, oy)
+check(ring is not None and ring["max"] < fit.RING_MIN,
+      f"倒した向きで頭打ちしても、位置依存が無ければ見つけない (最大 {ring and ring['max']:.4f}、{note}、捨てた往復 {dropped})")
+ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 90], lin_drift))[0], ox, oy)
+check(ring is None and "2 つ" in note, f"向きが3つ未満なら作らない: {note}")
+ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 30, 60, 90], lin_drift))[0], ox, oy)
+check(ring is None and "寄って" in note, f"向きが片側に寄っていれば作らない: {note}")
+ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 5, 120, 240, 355], lin_drift))[0], ox, oy)
+check(ring is not None and ring["dirs_measured"] == 3, f"近い向きの往復(0° をまたぐものも)はまとめる: {note}")
+
+
+def table_data(hold_fn):
+    """pull と hold だけの記録で process_hand を通す"""
+    pull = [(tr, *flat_drift(tr, 0, 0)) for tr in np.concatenate([np.zeros(60), np.linspace(0, 1, 400)])]
+    return {("left", "pull"): np.array(pull), ("left", "hold"): hold_rec(EIGHT, hold_fn)}
+
+
+_, _, d, _ = fit.process_hand(table_data(flat_drift), "left")
+check(d["hold"]["ring"] is not None and d["ring"] is None and "ring" not in " ".join(fit.fmt_block("left", ox, oy, None, d["ring"])),
+      f"位置依存が無ければ ring 行を書かない(最大 {d['hold']['ring']['max']:.4f} < {fit.RING_MIN})")
+_, _, d, _ = fit.process_hand(table_data(lin_drift), "left")
+check(d["ring"] is not None and any(l.startswith("ring ") for l in fit.fmt_block("left", ox, oy, None, d["ring"])),
+      "位置依存があれば ring 行を書く")
+_, _, d, _ = fit.process_hand(table_data(lin_drift), "left", allow_ring=False)
+check(d["ring"] is None and d["hold"]["skipped"], "ドライバーが ring を読めないなら、位置依存があっても書かない")
 
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)

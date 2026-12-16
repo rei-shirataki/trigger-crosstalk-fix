@@ -45,6 +45,8 @@ check(f'L"{tc.RAW_SHM_NAME}"' in hook, f"共有メモリの名前 {tc.RAW_SHM_NA
 check(cpp_number(hook, "kRawMagic") == tc.RAW_MAGIC, "magic が同じ")
 check(cpp_number(hook, "kRawVersion") is not None and cpp_number(hook, "kRawVersion") >= tc.RAW_SEQLOCK_VERSION,
       "ドライバーの版が seqlock を使う版以上")
+check(cpp_number(hook, "kRawVersion") == tc.RAW_RING_VERSION,
+      "ドライバーの版が ring 行を読める版と同じ(compensate.hpp に ring を足した版)")
 
 # struct Hand { ... } の中の型を宣言順に並べ、struct の書式に直して比べる
 body = re.search(r"struct Hand \{(.*?)\} hand\[2\];", hook, re.S)

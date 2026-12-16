@@ -71,7 +71,50 @@ int main(int argc, char** argv) {
   tdc::correct_xy(rt.left, 0.5f, 0.0f, 0.8f, &ox, &oy);
   CHECK(near(oy, 0.8f), "張り付いていなければ引き伸ばさない");
 
+  // 位置依存の追加のずれ (ring): 半径 0.5、4方向 (0°,90°,180°,270°)、bins=2 (t=0,1)。
+  // 0° に倒すとトリガー全開で +0.1、180° では -0.1 だけ x が余計にずれる。90°/270° は追加なし
+  const char* ring_txt =
+      "hand left\nbins 2\noff_x 0 0.2\noff_y 0 0\n"
+      "ring 0.5 4\nring_x 0 0.1 0 0 0 -0.1 0 0\nring_y 0 0 0 0 0 0 0 0\n";
+  tdc::Tables gt;
+  CHECK(tdc::parse_tables(ring_txt, gt, &err) && gt.left.ring.valid(2), "ring 行を parse できる");
+  // 追加のずれはテーブルで引いたあとの位置 p (= 生 - テーブル) で引くので、入力は「テーブル分 + p」で書く
+  tdc::correct_xy(gt.left, 1.0f, 0.2f + 0.5f, 0.0f, &ox, &oy);
+  CHECK(near(ox, 0.5f - 0.1f) && near(oy, 0.0f), "p が R ならその向きの追加のずれを引く");
+  tdc::correct_xy(gt.left, 1.0f, 0.2f - 0.5f, 0.0f, &ox, &oy);
+  CHECK(near(ox, -0.5f + 0.1f), "反対向きは反対の追加のずれを引く");
+  tdc::correct_xy(gt.left, 1.0f, 0.2f + 0.25f, 0.0f, &ox, &oy);
+  CHECK(near(ox, 0.25f - 0.05f), "R の半分なら追加のずれも半分(中心から線形)");
+  tdc::correct_xy(gt.left, 1.0f, 0.2f + 0.7f, 0.0f, &ox, &oy);
+  CHECK(near(ox, 0.7f - 0.14f), "R より外も中心からの距離に比例");
+  tdc::correct_xy(gt.left, 1.0f, 0.2f + 1.0f, 0.0f, &ox, &oy);
+  CHECK(near(ox, 1.0f - 0.2f), "半径 1 を超えた分は伸ばさない(生の値が頭打ちしているので)");
+  tdc::correct_xy(gt.left, 1.0f, 0.2f + 0.35355f, 0.35355f, &ox, &oy);
+  CHECK(near(ox, 0.35355f - 0.05f) && near(oy, 0.35355f), "45° は 0° と 90° の間で補間");
+  tdc::correct_xy(gt.left, 0.5f, 0.1f + 0.5f, 0.0f, &ox, &oy);
+  CHECK(near(ox, 0.5f - 0.05f), "トリガーの深さでも補間");
+  tdc::correct_xy(gt.left, 1.0f, 0.2f, 0.0f, &ox, &oy);
+  CHECK(near(ox, 0.0f) && near(oy, 0.0f), "倒していなければ追加なし(テーブルだけ)");
+  tdc::correct_xy(gt.left, 0.0f, 0.5f, 0.0f, &ox, &oy);
+  CHECK(near(ox, 0.5f), "トリガー 0 では追加なし");
+
+  // 張り付き中は、デッドゾーンで戻した位置に対してトリガー 1.0 の追加分を引く
+  tdc::Tables gs;
+  CHECK(tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 0 1 0 0 0.2 0 0.1\n"
+                          "ring 0.5 4\nring_x 0 0.1 0 0 0 -0.1 0 0\nring_y 0 0 0 0 0 0 0 0\n", gs, &err),
+        "sat と ring を一緒に parse できる");
+  tdc::correct_xy(gs.left, 1.0f, 0.0f, 0.15f, &ox, &oy);
+  CHECK(near(ox, 0.0f) && near(oy, 0.0f), "中心で握り込んだだけのずれを、倒したと取り違えない");
+  tdc::correct_xy(gs.left, 1.0f, 0.5f, 0.15f, &ox, &oy);
+  CHECK(near(ox, 0.4f) && near(oy, 0.0f), "握り込みを戻したあとの位置 (0.5,0) で ring を引く");
+
   tdc::Tables bad;
+  CHECK(tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nfuture_key 1 2 3\n", bad, &err) && bad.left.valid(),
+        "未知のキーは読み飛ばす(新しい fit.py の出力を古いドライバーが捨てないように)");
+  CHECK(!tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0.5 4\nring_x 0 0\nring_y 0 0\n", bad, &err),
+        "ring の要素数が 方向数×bins と違うと失敗");
+  CHECK(!tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0.5 4\n", bad, &err), "ring_x/ring_y が無いと失敗");
+  CHECK(!tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0 4\n", bad, &err), "ring の半径 0 は失敗");
   CHECK(!tdc::parse_tables("hand left\nbins 3\noff_x 0 1\n", bad, &err), "要素数が合わないと失敗");
   CHECK(!tdc::parse_tables("hand up\n", bad, &err), "不正な hand は失敗");
   CHECK(!tdc::parse_tables("hand left\nsat 1 0 0 0.1\n", bad, &err), "sat の値が足りないと失敗");
@@ -105,6 +148,42 @@ int main(int argc, char** argv) {
     }
     std::printf("握り込み補正後の残り (最大) = %.4f\n", sw);
     CHECK(sw < 0.01f, "握り込みの強さによらず 0.01 以内に戻る");
+    // gen_synth.py の位置依存: ずれは OFF(t)·(1 + x)。倒した位置で補正後に元の位置へ戻るか
+    CHECK(ft.left.ring.valid(ft.left.off_x.size()), "位置依存の追加のずれ (ring) ができている");
+    float pw = 0, pw_table = 0;
+    for (int k = 0; k < 16; ++k) {
+      for (float r : {0.3f, 0.5f, 0.8f}) {
+        for (float tr : {0.3f, 0.6f, 0.95f}) {
+          const float px = r * std::cos(k * 0.3927f), py = r * std::sin(k * 0.3927f);
+          const float m = 1 + px;
+          const float rx = 0.004f + px + 0.10f * tr * tr * m, ry = -0.003f + py - 0.06f * tr * m;
+          float cx, cy;
+          tdc::correct_xy(ft.left, tr, rx, ry, &cx, &cy);
+          pw = std::fmax(pw, std::hypot(cx - 0.004f - px, cy + 0.003f - py));
+          pw_table = std::fmax(pw_table, std::hypot(rx - tdc::lookup(ft.left.off_x, tr) - 0.004f - px,
+                                                    ry - tdc::lookup(ft.left.off_y, tr) + 0.003f - py));
+        }
+      }
+    }
+    std::printf("倒した位置での残り (最大): テーブルだけ %.4f → ring も使うと %.4f\n", pw_table, pw);
+    CHECK(pw < 0.015f && pw < pw_table * 0.3f, "倒した位置でも 0.015 以内に戻り、テーブルだけより大きく減る");
+    // 張り付き中に端まで倒したとき(位置依存のずれも端で一番大きい)、どの向きでも端まで届くか。
+    // reach を ring 抜きで作ると、ずれが内側に向く側で届かなくなる
+    float rim = 2;
+    for (int k = 0; k < 72; ++k) {
+      for (float s : {0.0f, 0.025f, 0.05f}) {
+        const float ux = std::cos(k * 0.08727f), uy = std::sin(k * 0.08727f);
+        float rx = 0.004f + ux + 0.10f * (1 + ux) + 0.6f * s, ry = -0.003f + uy - 0.06f * (1 + ux) + 0.8f * s;
+        const float rr = std::hypot(rx, ry);
+        if (rr > 1) rx /= rr, ry /= rr;  // SteamVR と同じく半径1で頭打ち
+        float cx, cy;
+        tdc::correct_xy(ft.left, 1.0f, rx, ry, &cx, &cy);
+        rim = std::fmin(rim, std::hypot(cx, cy));
+      }
+    }
+    std::printf("張り付き中に端まで倒したときに届く範囲 (最小) = %.4f\n", rim);
+    // reach を ring 抜きで作ると 0.89 くらいまで落ちる。0.97 との差は reach の方向の刻み(36)と、ring を引く位置の近似の分
+    CHECK(rim >= 0.97f, "張り付き中も、ring の分を含めてどの向きでも端まで届く");
   }
   std::printf(fails ? "FAILED (%d)\n" : "ALL PASSED\n", fails);
   return fails ? 1 : 0;
