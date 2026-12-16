@@ -97,6 +97,24 @@ sub("</style>", """
   .rec-meta { flex: 1; min-width: 0; }
 </style>""")
 
+# 5b3. 手順4だけを消すボタン。手順4は録り直すことが多いので、手順1〜3を残したまま消せるようにする。
+# 部品はリセットと同じ .btn-secondary。手順4の記録があるときだけ出す
+sub("""          <button type="button" class="btn-secondary" id="btnReset">""",
+    """          <button type="button" class="btn-secondary" id="btnClearHold" hidden title="手順4の記録だけを消します(手順1〜3は残ります)">
+            <span>手順4を消す</span>
+          </button>
+          <button type="button" class="btn-secondary" id="btnReset">""")
+sub("</style>", """
+  #btnClearHold[hidden] { display: none; }
+  /* ボタンが3つになったので、狭い画面では保存ボタンを次の行に送る(文字を折り返さない) */
+  .apply-actions { flex-wrap: wrap; }
+  .apply-actions button { white-space: nowrap; }
+</style>""")
+sub("    stepProgressText.textContent = `${doneCount} / 3 完了`;",
+    """    stepProgressText.textContent = `${doneCount} / 3 完了`;
+    const btnClearHold = document.getElementById('btnClearHold');
+    if (btnClearHold) btnClearHold.hidden = !(LIVE && p.stepsDone[3]);""")
+
 # 5c. ドライバー登録のポップアップ。部品は既存のもの(.btn-primary / .btn-secondary / 色・角丸・影の変数)だけを使う
 DRV_CSS = r'''
   /* ドライバー登録ポップアップ(既存のトークンのみ) */
@@ -385,6 +403,16 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
     await refreshStatus();
     showToast(`${profiles[hand].label}の測定データをリセットしました`);
   }
+
+  document.getElementById('btnClearHold').addEventListener('click', async () => {
+    const hand = currentHand;
+    if (isRecording) { showToast('録画中は消せません'); return; }
+    const r = await api('/api/reset', { hand, phase: 'hold' });
+    if (r.error) { showToast(r.error); return; }
+    profiles[hand].dirty = true;
+    await refreshStatus();
+    showToast(`${profiles[hand].label}の手順4の記録を消しました(手順1〜3は残っています)`);
+  });
 
   // ===== ドライバー登録ポップアップ =====
   const drvOverlay = document.getElementById('drvOverlay');

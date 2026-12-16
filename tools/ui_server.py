@@ -31,7 +31,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit  # noqa: E402
 from tcf_common import (HANDS, RAW_RING_VERSION, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
-                        get_enabled as _get_enabled, pause_enabled, resume_enabled, save_phase_rows,
+                        drop_phase_rows, get_enabled as _get_enabled, pause_enabled, resume_enabled, save_phase_rows,
                         set_enabled as _set_enabled)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -708,8 +708,15 @@ def api_post(path, body):
         hand = body.get("hand")
         if not isinstance(hand, str) or hand not in HANDS:
             return {"error": "hand が不正です"}, 400
+        # phase を付けると、その手順の記録だけを消す。付けなければその手の記録をすべて消す
+        phase = body.get("phase")
+        if phase is not None and (not isinstance(phase, str) or phase not in STEP_ORDER):
+            return {"error": "phase が不正です"}, 400
         with LOCK:
-            drop_hand_rows(CSV_PATH, hand)
+            if phase is None:
+                drop_hand_rows(CSV_PATH, hand)
+            else:
+                drop_phase_rows(CSV_PATH, hand, phase)
         return {"reset": True}
     return {"error": "not found"}, 404
 

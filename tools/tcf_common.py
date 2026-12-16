@@ -183,6 +183,13 @@ def drop_hand_rows(path, hand):
             write_sample_rows(path, [r for r in read_sample_rows(path) if r[0] != hand])
 
 
+def drop_phase_rows(path, hand, phase):
+    """その手・その手順の記録だけを消す(手順4だけ録り直したいときなど)"""
+    with file_lock(path):
+        if Path(path).exists():
+            write_sample_rows(path, [r for r in read_sample_rows(path) if not (r[0] == hand and r[1] == phase)])
+
+
 # ---------- 補正のオン/オフ (enabled.txt) ----------
 def enabled_path(cfg=None):
     return Path(cfg or config_dir()) / "enabled.txt"

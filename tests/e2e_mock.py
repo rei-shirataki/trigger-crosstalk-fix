@@ -302,6 +302,8 @@ try:
 
     # 右手は別: まだ何も無い
     check(get("/api/status")["hands"]["right"]["steps"] == [False] * 4, "右手は未測定のまま")
+    post("/api/reset", {"hand": "left", "phase": "hold"})
+    check(get("/api/status")["hands"]["left"]["steps"] == [True, True, True, False], "手順4だけを消せて、手順1〜3は残る")
     post("/api/reset", {"hand": "left"})
     check(get("/api/status")["hands"]["left"]["steps"] == [False] * 4, "リセットで測定データが消える")
     check(get("/api/status")["hands"]["left"]["applied"], "リセットしても適用済みテーブルは残る")
