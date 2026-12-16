@@ -153,10 +153,18 @@ ring, note = fit.fit_ring(fit.segment_hold(hold_rec(EIGHT, lin_drift))[0], ox, o
 before, after = fit.ring_residual(fit.segment_hold(hold_rec(EIGHT, lin_drift))[0], ox, oy, ring)
 check(ring is not None and after < 0.01 and after < before * 0.2,
       f"位置依存を推定して消せる: 倒した位置での残り {before:.4f} → {after:.4f} ({note})")
+# 0.8 まで倒すと、ずれの向き(約 -55°)では生の値が 1 を超えて頭打ちする。頭打ちした分を使うと、
+# 位置依存が無いのに「その向きはずれが小さい」と見えてしまう
+segs, dropped = fit.segment_hold(hold_rec(EIGHT, flat_drift, radius=0.8))
+ring, note = fit.fit_ring(segs, ox, oy)
+check(ring is not None and ring["max"] < fit.RING_MIN,
+      f"倒した向きで頭打ちしても、位置依存が無ければ見つけない (最大 {ring and ring['max']:.4f}、{note}、捨てた往復 {dropped})")
 ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 90], lin_drift))[0], ox, oy)
 check(ring is None and "2 つ" in note, f"向きが3つ未満なら作らない: {note}")
 ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 30, 60, 90], lin_drift))[0], ox, oy)
 check(ring is None and "寄って" in note, f"向きが片側に寄っていれば作らない: {note}")
+ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 5, 120, 240, 355], lin_drift))[0], ox, oy)
+check(ring is not None and ring["dirs_measured"] == 3, f"近い向きの往復(0° をまたぐものも)はまとめる: {note}")
 
 
 def table_data(hold_fn):
@@ -171,6 +179,8 @@ check(d["hold"]["ring"] is not None and d["ring"] is None and "ring" not in " ".
 _, _, d, _ = fit.process_hand(table_data(lin_drift), "left")
 check(d["ring"] is not None and any(l.startswith("ring ") for l in fit.fmt_block("left", ox, oy, None, d["ring"])),
       "位置依存があれば ring 行を書く")
+_, _, d, _ = fit.process_hand(table_data(lin_drift), "left", allow_ring=False)
+check(d["ring"] is None and d["hold"]["skipped"], "ドライバーが ring を読めないなら、位置依存があっても書かない")
 
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)

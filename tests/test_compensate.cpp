@@ -167,6 +167,23 @@ int main(int argc, char** argv) {
     }
     std::printf("倒した位置での残り (最大): テーブルだけ %.4f → ring も使うと %.4f\n", pw_table, pw);
     CHECK(pw < 0.015f && pw < pw_table * 0.3f, "倒した位置でも 0.015 以内に戻り、テーブルだけより大きく減る");
+    // 張り付き中に端まで倒したとき(位置依存のずれも端で一番大きい)、どの向きでも端まで届くか。
+    // reach を ring 抜きで作ると、ずれが内側に向く側で届かなくなる
+    float rim = 2;
+    for (int k = 0; k < 72; ++k) {
+      for (float s : {0.0f, 0.025f, 0.05f}) {
+        const float ux = std::cos(k * 0.08727f), uy = std::sin(k * 0.08727f);
+        float rx = 0.004f + ux + 0.10f * (1 + ux) + 0.6f * s, ry = -0.003f + uy - 0.06f * (1 + ux) + 0.8f * s;
+        const float rr = std::hypot(rx, ry);
+        if (rr > 1) rx /= rr, ry /= rr;  // SteamVR と同じく半径1で頭打ち
+        float cx, cy;
+        tdc::correct_xy(ft.left, 1.0f, rx, ry, &cx, &cy);
+        rim = std::fmin(rim, std::hypot(cx, cy));
+      }
+    }
+    std::printf("張り付き中に端まで倒したときに届く範囲 (最小) = %.4f\n", rim);
+    // reach を ring 抜きで作ると 0.89 くらいまで落ちる。0.97 との差は reach の方向の刻み(36)と、ring を引く位置の近似の分
+    CHECK(rim >= 0.97f, "張り付き中も、ring の分を含めてどの向きでも端まで届く");
   }
   std::printf(fails ? "FAILED (%d)\n" : "ALL PASSED\n", fails);
   return fails ? 1 : 0;

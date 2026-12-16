@@ -303,6 +303,8 @@ class MockReader(Reader):
         super().__init__()
         self.vr_ok = True
         self.recorder_getter = recorder_getter
+        # e2e で古いドライバーを模擬する(既定は ring を読める版)
+        self.driver_version = int(os.environ.get("TDC_MOCK_DRIVER_VERSION", RAW_RING_VERSION))
         self.t0 = time.time()
         self._cache = {}
         threading.Thread(target=self.loop, daemon=True).start()
@@ -536,7 +538,11 @@ def api_post(path, body):
             return {"error": "hand が不正です"}, 400
         with LOCK:
             try:
-                ox, oy, d, tilt = fit.apply_hand(str(CSV_PATH), str(TABLE_PATH), hand)
+                # ring を読めないドライバーが動いているなら、書く前に外す。書いてから警告しても、古いドライバーは
+                # そのテーブルを読めず、SteamVR を再起動すると補正が全部止まる
+                ver = STATE.reader.driver_version
+                old_driver = ver is not None and ver < RAW_RING_VERSION
+                ox, oy, d, tilt = fit.apply_hand(str(CSV_PATH), str(TABLE_PATH), hand, allow_ring=not old_driver)
             except ValueError as e:
                 return {"error": str(e)}, 400
         res = {"before_max": d["before_max"], "after_max": d["after_max"], "samples": d["samples"], "tilt": None,
@@ -546,11 +552,9 @@ def api_post(path, body):
             res["hold"] = {"segments": hd["segments"], "dropped": hd["dropped"], "note": hd["note"],
                            "ring_max": hd["ring"]["max"] if hd["ring"] else None, "written": d["ring"] is not None,
                            "before": hd["before"], "after": hd["after"]}
-        ver = STATE.reader.driver_version
-        if d["ring"] is not None and ver is not None and ver < RAW_RING_VERSION:
-            # 古いドライバーは ring 行のあるテーブルを丸ごと捨てて、補正が止まる
-            res["warning"] = ("動いているドライバーが古く、位置依存の補正を読めません。"
-                              "ドライバーを更新して SteamVR を再起動してください")
+        if hd and hd["skipped"]:
+            res["warning"] = ("動いているドライバーが古く位置依存の補正を読めないので、その分は入れずに保存しました。"
+                              "ドライバーを更新して SteamVR を再起動してから、もう一度保存してください")
         if tilt:
             # ok は「位置依存ありと言えるほどの差が無い」。判定できたかどうかは decided で別に返す
             res["tilt"] = {"dev": tilt[0], "sectors": tilt[1], "ok": fit.tilt_ok(tilt[0], tilt[2]),

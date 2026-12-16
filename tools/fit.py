@@ -39,9 +39,11 @@ TILT_MIN_BOTH = TILT_SECTORS // 2
 HOLD_REST = 0.03     # これ未満はトリガーを離している
 HOLD_ANCHOR = 10     # 往復の前後で、本当の位置を決めるのに使うサンプル数
 HOLD_MOVE = 0.03     # 往復の前後で位置がこれ以上違えば、トリガーにつられて動いたとみなして捨てる
-HOLD_R_MIN = 0.2     # これより中心に近いと、追加のずれを半径 R の量に割り戻すときに誤差が大きくなる
+# これより中心に近いと、追加のずれを端の量に伸ばすとき(1/R 倍)に、本当の位置の誤差(HOLD_MOVE の半分まで)も伸びる
+HOLD_R_MIN = 0.4
 HOLD_R_MAX = 0.9     # これより外は、ずれで頭打ちする
 RING_DIRS = 8        # table.txt に書く方向の数
+HOLD_SAME_DIR = 15   # この角度(度)以内の往復は同じ向きとしてまとめる
 # 追加のずれがこれ未満なら ring 行を書かない。位置依存が無ければ、古いドライバーでも読めるテーブルのままにする
 RING_MIN = 0.01
 
@@ -105,30 +107,37 @@ def stretch_rim(reach, x, y):
     return x * k, y * k
 
 
-def correct_sat(z, x, y):
+def correct_sat(z, x, y, ring=None):
     """張り付き中の補正後の値(compensate.hpp の correct_xy と同じ。[-1,1] への丸めも含む)"""
     sx, sy = sat_offset(z, x, y)
-    cx, cy = stretch_rim(z.get("reach"), x - sx, y - sy)
+    cx, cy = x - sx, y - sy
+    ex, ey = ring_offset(ring, 1.0, cx, cy)
+    cx, cy = stretch_rim(z.get("reach"), cx - ex, cy - ey)
     return np.clip(cx, -1, 1), np.clip(cy, -1, 1)
 
 
-def sat_reach(z, bx, by, rim_points=1440, levels=9):
+def sat_reach(z, bx, by, rim_points=1440, levels=9, ring=None):
     """記録した範囲のどの強さで握り込んでも、各向きにどこまで届くか。
     スティックを端(半径1)まで倒した点に握り込みのずれを足し、SteamVR と同じく半径1で頭打ちにしてから補正する。
-    向きごとの最大半径を握り込みの強さごとに求め、その最小を取る(一番届かない強さに合わせる)"""
+    向きごとの最大半径を握り込みの強さごとに求め、その最小を取る(一番届かない強さに合わせる)。
+    ring があれば、端で増える位置依存のずれも足してから、ドライバーと同じく引く。
+    ring は端で測った量の 1/R 倍効くので、入れずに求めると、ずれが内側に向く側で握り込み中に端まで届かなくなる"""
     phi = np.linspace(0, 2 * math.pi, rim_points, endpoint=False)
     ux, uy = np.cos(phi), np.sin(phi)
     d = np.array([z["dx"], z["dy"]])
     n = np.array([-d[1], d[0]])
     reach = np.full(REACH_BINS, np.inf)
+    gx, gy = ring_offset(ring, 1.0, ux + bx, uy + by)
     for s in np.linspace(z["lo"], z["hi"], levels):
         drift = s * d + z["qo"] * n
-        rx, ry = ux + bx + drift[0], uy + by + drift[1]
+        rx, ry = ux + bx + drift[0] + gx, uy + by + drift[1] + gy
         rr = np.hypot(rx, ry)
         k = np.where(rr > 1, 1 / rr, 1.0)
         rx, ry = rx * k, ry * k
         sx, sy = sat_offset(z, rx, ry)
         cx, cy = rx - sx, ry - sy
+        ex, ey = ring_offset(ring, 1.0, cx, cy)
+        cx, cy = cx - ex, cy - ey
         r = np.hypot(cx, cy)
         b = (np.mod(np.arctan2(cy, cx), 2 * math.pi) / (2 * math.pi) * REACH_BINS).round().astype(int) % REACH_BINS
         best = np.zeros(REACH_BINS)
@@ -324,7 +333,12 @@ def segment_hold(a):
         if np.hypot(*(pb - pa)) > HOLD_MOVE or not (HOLD_R_MIN <= r <= HOLD_R_MAX):
             dropped += 1
             continue
-        segs.append({"p": (float(p[0]), float(p[1])), "s": run[run[:, 0] < SAT]})
+        # 張り付き(握り込み)中と、ずれで端に頭打ちしたサンプルは使わない。頭打ちした分はずれが小さく見えるため
+        use = run[(run[:, 0] < SAT) & ~is_clipped(run)]
+        if len(use) < len(run) // 2:
+            dropped += 1  # 半分以上が頭打ち。この向きは倒しすぎ
+            continue
+        segs.append({"p": (float(p[0]), float(p[1])), "s": use})
     return segs, dropped
 
 
@@ -363,7 +377,7 @@ def fit_ring(segs, ox, oy, dirs=RING_DIRS):
     centers = np.linspace(0.0, 1.0, bins)
     half = 1.5 / (bins - 1)
     R = float(np.median([math.hypot(*s["p"]) for s in segs]))
-    curves = {}  # 方向の番号 → [(ex, ey) の曲線, ...]
+    curves = []  # (向きの角度, ex の曲線, ey の曲線)
     for s in segs:
         a = s["s"]
         if len(a) < 10:
@@ -383,22 +397,33 @@ def fit_ring(segs, ox, oy, dirs=RING_DIRS):
         cx = np.interp(centers, centers[ok], cx[ok])
         cy = np.interp(centers, centers[ok], cy[ok])
         cx[0] = cy[0] = 0.0  # トリガー 0 ではテーブルと同じく追加も 0
-        d = int(round(math.atan2(s["p"][1], s["p"][0]) / (2 * math.pi) * dirs)) % dirs
-        curves.setdefault(d, []).append((cx, cy))
-    if len(curves) < 3:
-        return None, f"測れた向きが {len(curves)} つしかありません(3つ以上の向きで記録してください)"
-    have = sorted(curves)
-    gaps = np.diff(have + [have[0] + dirs])
-    if gaps.max() * 360 / dirs > 180:
+        deg = math.degrees(math.atan2(s["p"][1], s["p"][0])) % 360
+        curves.append((deg, cx, cy))
+    # HOLD_SAME_DIR 度以内の往復は同じ向きとしてまとめる(同じ向きで何度か往復したとき)
+    curves.sort(key=lambda c: c[0])
+    groups = []
+    for c in curves:
+        if groups and c[0] - groups[-1][-1][0] <= HOLD_SAME_DIR:
+            groups[-1].append(c)
+        else:
+            groups.append([c])
+    if len(groups) > 1 and groups[0][0][0] + 360 - groups[-1][-1][0] <= HOLD_SAME_DIR:
+        groups[0] = [(c[0] - 360, c[1], c[2]) for c in groups.pop()] + groups[0]  # 0° をまたぐ組
+    if len(groups) < 3:
+        return None, f"測れた向きが {len(groups)} つしかありません(3つ以上の向きで記録してください)"
+    ang = np.array([np.mean([c[0] for c in g]) % 360 for g in groups])
+    order = np.argsort(ang)
+    ang = ang[order]
+    if np.diff(np.r_[ang, ang[0] + 360]).max() > 180:
         return None, "測れた向きが片側に寄っています(反対側の向きでも記録してください)"
-    mx = np.array([np.mean([c[0] for c in curves[d]], axis=0) for d in have])  # (向き, bins)
-    my = np.array([np.mean([c[1] for c in curves[d]], axis=0) for d in have])
-    ang = np.array(have, dtype=float)
-    gx = np.array([np.interp(np.arange(dirs), ang, mx[:, b], period=dirs) for b in range(bins)]).T
-    gy = np.array([np.interp(np.arange(dirs), ang, my[:, b], period=dirs) for b in range(bins)]).T
-    ring = {"r": R, "x": gx.tolist(), "y": gy.tolist(), "dirs_measured": len(have),
+    mx = np.array([np.mean([c[1] for c in groups[i]], axis=0) for i in order])  # (向き, bins)
+    my = np.array([np.mean([c[2] for c in groups[i]], axis=0) for i in order])
+    out = np.arange(dirs) * 360 / dirs
+    gx = np.array([np.interp(out, ang, mx[:, b], period=360) for b in range(bins)]).T
+    gy = np.array([np.interp(out, ang, my[:, b], period=360) for b in range(bins)]).T
+    ring = {"r": R, "x": gx.tolist(), "y": gy.tolist(), "dirs_measured": len(groups),
             "max": float(np.hypot(gx, gy).max())}
-    return ring, f"{len(have)} 方向・{sum(len(v) for v in curves.values())} 往復から作りました"
+    return ring, f"{len(groups)} 方向・{len(curves)} 往復から作りました"
 
 
 def ring_residual(segs, ox, oy, ring):
@@ -418,7 +443,7 @@ def ring_residual(segs, ox, oy, ring):
     return before, after
 
 
-def process_hand(data, hand, bins=33):
+def process_hand(data, hand, bins=33, allow_ring=True):
     """1つの手のテーブルを作る。戻り値: (off_x, off_y, 診断, 位置依存の確認結果)。
     位置依存の確認結果は None(円の記録なし/足りない) か tilt_check の戻り値"""
     a = data.get((hand, "pull"))
@@ -433,9 +458,16 @@ def process_hand(data, hand, bins=33):
         ring, note = fit_ring(segs, ox, oy)
         before, after = ring_residual(segs, ox, oy, ring) if ring else (None, None)
         d["hold"] = {"segments": len(segs), "dropped": dropped, "note": note, "ring": ring,
-                     "before": before, "after": after}
+                     "before": before, "after": after, "skipped": False}
         if ring and ring["max"] >= RING_MIN:
-            d["ring"] = ring
+            # allow_ring=False(動いているドライバーが ring を読めない)なら書かない。書くと古いドライバーはテーブルごと捨てる
+            if allow_ring:
+                d["ring"] = ring
+            else:
+                d["hold"]["skipped"] = True
+        if d["ring"] and d["sat"]:
+            bx, by = d["baseline"]
+            d["sat"]["reach"] = sat_reach(d["sat"], bx, by, ring=d["ring"])
     c0, c1 = data.get((hand, "circle0")), data.get((hand, "circle1"))
     tilt = None
     if c0 is not None and c1 is not None:
@@ -506,10 +538,11 @@ def write_blocks(path, blocks):
     replace_file(tmp, path)  # ドライバーが書き途中を読まないよう、置き換えは一度に行う
 
 
-def apply_hand(csv_path, table_path, hand, bins=33):
-    """samples.csv から hand のテーブルを作り、table_path にその手の分だけ書く(他の手は保つ)"""
+def apply_hand(csv_path, table_path, hand, bins=33, allow_ring=True):
+    """samples.csv から hand のテーブルを作り、table_path にその手の分だけ書く(他の手は保つ)。
+    allow_ring=False なら位置依存の分(ring 行)は書かない"""
     data = load(csv_path)
-    ox, oy, d, tilt = process_hand(data, hand, bins)
+    ox, oy, d, tilt = process_hand(data, hand, bins, allow_ring)
     blocks = read_existing(table_path)
     blocks[hand] = fmt_block(hand, ox, oy, d["sat"], d["ring"])
     write_blocks(table_path, blocks)

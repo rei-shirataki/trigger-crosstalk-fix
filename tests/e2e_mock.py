@@ -184,6 +184,31 @@ try:
         check("ok: fit.py の出力を parse できる" in out.stdout, "C++ コアで table.txt を読めた")
     else:
         print("skip: TDC_TEST_COMPENSATE が無いので C++ コアでの読み込みは確かめない")
+    check(any(l.startswith("ring ") for l in tbl.read_text(encoding="utf-8").splitlines()), "table.txt に ring 行が入る")
+
+    # ring を読めない古いドライバー(shm version 2)が動いているときは、ring 行を書かずに保存して警告する
+    old = subprocess.Popen([sys.executable, "-I", str(ROOT / "tools" / "ui_server.py"), "--mock", "--no-browser",
+                            "--port", str(PORT + 1)], env={**env, "TDC_MOCK_DRIVER_VERSION": "2"},
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        old_base = f"http://127.0.0.1:{PORT + 1}"
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(old_base + "/api/status", timeout=5).close()
+                break
+            except Exception:
+                time.sleep(0.1)
+        req = urllib.request.Request(old_base + "/api/apply", data=json.dumps({"hand": "left"}).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            r = json.load(resp)
+        lines = tbl.read_text(encoding="utf-8").splitlines()
+        check(r.get("warning") and "古く" in r["warning"] and not any(l.startswith("ring") for l in lines)
+              and any(l.startswith("off_x") for l in lines),
+              f"古いドライバーには ring 行を書かずに保存し、警告する: {r.get('warning')}")
+    finally:
+        old.terminate()
+        old.wait(timeout=5)
 
     # 右手は別: まだ何も無い
     check(get("/api/status")["hands"]["right"]["steps"] == [False] * 4, "右手は未測定のまま")
