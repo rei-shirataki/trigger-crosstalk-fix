@@ -7,13 +7,16 @@
 #include <openvr_driver.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
+#include "config.hpp"
 #include "hook.hpp"
 
 #ifdef _WIN32
@@ -38,49 +41,33 @@ fs::path config_base() {
 
 fs::path config_dir() { return config_base() / "TriggerCrosstalkFix"; }
 
-// 改名前の設定フォルダ。新しいフォルダが無ければ、ここから測定結果を引き継ぐ
+// 改名前の設定フォルダ。新しいフォルダが無ければ、ここから測定結果を引き継ぐ(config.hpp の migrate_legacy_dir)
 fs::path legacy_config_dir() { return config_base() / "TriggerDriftComp"; }
-
-// 新しいフォルダが無く、古いフォルダがあれば中身ごとコピーする。コピーしたら true。
-// 設定画面(tcf_common.py の migrate_legacy_dir)も同じことをするので、どちらが先に起動しても引き継げる。
-// move にしないのは、旧ドライバーが旧フォルダのファイルを開いていると Windows では失敗するのと、
-// 旧フォルダを退避として残しておきたいから
-bool migrate_legacy_dir(const fs::path& old_dir, const fs::path& new_dir) {
-  std::error_code ec;
-  if (fs::exists(new_dir, ec) || !fs::is_directory(old_dir, ec)) return false;
-  // 一時フォルダへコピーしてから名前を変え、途中で失敗しても半端な新フォルダを残さない
-  fs::path tmp = new_dir;
-  tmp += ".migrating-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-  fs::copy(old_dir, tmp, fs::copy_options::recursive, ec);
-  if (!ec) fs::rename(tmp, new_dir, ec);
-  if (ec) {
-    std::error_code ignore;
-    fs::remove_all(tmp, ignore);  // 設定画面が先に作り終えていたなど。そのときは新フォルダをそのまま使う
-    return false;
-  }
-  return true;
-}
-
-bool read_file(const fs::path& p, std::string& out) {
-  std::ifstream f(p, std::ios::binary);
-  if (!f) return false;
-  std::stringstream ss;
-  ss << f.rdbuf();
-  out = ss.str();
-  return true;
-}
 
 class Provider : public vr::IServerTrackedDeviceProvider {
  public:
   vr::EVRInitError Init(vr::IVRDriverContext* ctx) override {
     VR_INIT_SERVER_DRIVER_CONTEXT(ctx);
-    dir_ = config_dir();
-    if (migrate_legacy_dir(legacy_config_dir(), dir_)) {
-      log_line("旧設定フォルダ " + legacy_config_dir().string() + " の中身を引き継ぎました");
+    fs::path dir = config_dir();
+    fs::path wait_for;  // 引き継ぎに失敗したとき、新しいフォルダができたら切り替える
+    switch (tcf_config::migrate_legacy_dir(legacy_config_dir(), dir)) {
+      case tcf_config::Migration::Migrated:
+        log_line("旧設定フォルダ " + legacy_config_dir().string() + " の中身を引き継ぎました");
+        break;
+      case tcf_config::Migration::Failed:
+        // 新しいフォルダは作らない(作ると次から引き継ぎ済みとみなされる)。今回は旧フォルダを読み、
+        // 設定画面が引き継ぎを済ませて新しいフォルダができたら、そちらへ切り替える
+        log_line("旧設定フォルダの引き継ぎに失敗しました。次の起動でもう一度試します。今回は旧フォルダを読みます");
+        wait_for = dir;
+        dir = legacy_config_dir();
+        break;
+      case tcf_config::Migration::NotNeeded: {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        break;
+      }
     }
-    std::error_code ec;
-    fs::create_directories(dir_, ec);
-    log_line("起動。設定フォルダ: " + dir_.string());
+    log_line("起動。設定フォルダ: " + dir.string());
 
     tcf_hook::Env env;
     env.log = log_line;
@@ -95,12 +82,24 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     } else {
       log_line("フックを差し込みました");
     }
-    reload(true);
-    started_ = last_reload_ = last_report_ = Clock::now();
+
+    tcf_config::Reloader::Sinks sinks;
+    sinks.set_tables = [](const tcf::Tables& t) { tcf_hook::Hook::instance().set_tables(t); };
+    sinks.set_enabled = [](bool e) { tcf_hook::Hook::instance().set_enabled(e); };
+    sinks.log = log_line;
+    reloader_ = std::make_unique<tcf_config::Reloader>(dir, sinks);
+    if (!wait_for.empty()) reloader_->switch_when_exists(wait_for);
+    reloader_->reload(true);
+    // 2回目からの読み直しは別スレッドで行う。RunFrame でファイルを読むと、遅いディスクやウイルス対策ソフトの検査で
+    // フレームが止まる
+    stop_ = false;
+    worker_ = std::thread([this] { reload_loop(); });
+    started_ = last_report_ = Clock::now();
     return vr::VRInitError_None;
   }
 
   void Cleanup() override {
+    stop_worker();
     // 外せなかったとき(別のフックが後から差し替えた など)は、uninstall が DLL を固定し、理由をログに書く
     if (tcf_hook::Hook::instance().uninstall()) {
       log_line("終了");
@@ -109,16 +108,14 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     }
   }
 
+  ~Provider() { stop_worker(); }
+
   const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
 
   // フレーム数で数えないのは、RunFrame の呼ばれる頻度がリフレッシュレート(Quest 3 は 72/90/120Hz)や
   // 負荷で変わり、「90 回 = 1 秒」とすると間隔も 1 分後の警告もずれるため
   void RunFrame() override {
     const auto now = Clock::now();
-    if (now - last_reload_ >= std::chrono::seconds(1)) {  // 設定ファイルを確認
-      last_reload_ = now;
-      reload(false);
-    }
     if (now - last_report_ >= std::chrono::seconds(30)) {  // フックの稼働状況をログに出す
       last_report_ = now;
       report_stats(now - started_ >= std::chrono::minutes(1));
@@ -130,64 +127,24 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   void LeaveStandby() override {}
 
  private:
-  static fs::file_time_type mtime(const fs::path& p) {
-    std::error_code ec;
-    auto t = fs::last_write_time(p, ec);
-    return ec ? fs::file_time_type::min() : t;
+  // 約1秒ごとに設定ファイルを確認する。止めるときはすぐ抜ける
+  void reload_loop() {
+    std::unique_lock<std::mutex> lk(worker_mu_);
+    while (!stop_) {
+      if (worker_cv_.wait_for(lk, std::chrono::seconds(1), [this] { return stop_; })) break;
+      lk.unlock();
+      reloader_->reload(false);
+      lk.lock();
+    }
   }
 
-  void reload(bool first) {
-    auto& hook = tcf_hook::Hook::instance();
-
-    const fs::path tp = dir_ / "table.txt";
-    const auto tm = mtime(tp);
-    if (first || tm != table_mtime_) {
-      std::string text;
-      if (read_file(tp, text)) {
-        table_mtime_ = tm;
-        tcf::Tables t;
-        std::string err;
-        if (tcf::parse_tables(text, t, &err)) {
-          hook.set_tables(t);
-          table_loaded_ = true;
-          log_line(std::string("table.txt を読み込みました (左:") + (t.left.valid() ? "あり" : "なし") +
-                   " 右:" + (t.right.valid() ? "あり" : "なし") + ")");
-        } else {
-          log_line("table.txt を読めません: " + err);
-        }
-      } else if (tm == fs::file_time_type::min()) {
-        // ファイルが無い。消されたのなら、古いテーブルで補正し続けないようにやめる
-        table_mtime_ = tm;
-        if (table_loaded_) {
-          hook.set_tables(tcf::Tables{});
-          table_loaded_ = false;
-          log_line("table.txt が無くなったので、補正をやめて素通しにします");
-        } else if (first) {
-          log_line("table.txt がまだありません。補正は素通しです");
-        }
-      }
-      // ファイルはあるのに開けない(置き換えの最中など)ときは mtime を進めず、次の周期で読み直す
+  void stop_worker() {
+    {
+      std::lock_guard<std::mutex> lk(worker_mu_);
+      stop_ = true;
     }
-
-    const fs::path ep = dir_ / "enabled.txt";
-    const auto em = mtime(ep);
-    if (first || em != enabled_mtime_) {
-      std::string text;
-      bool enabled = true;
-      const bool exists = em != fs::file_time_type::min();
-      const bool ok = read_file(ep, text);
-      if (exists && !ok) return;  // 開けなかった。次の周期で読み直す
-      enabled_mtime_ = em;
-      if (ok) {
-        for (char c : text) {
-          if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
-          enabled = (c != '0');
-          break;
-        }
-      }
-      hook.set_enabled(enabled);
-      log_line(std::string("補正: ") + (enabled ? "オン" : "オフ"));
-    }
+    worker_cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
   }
 
   // warn: 起動から1分たったか。それより前は部品の作成が終わっていないことがあり、警告すると誤報になる
@@ -202,12 +159,13 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     }
   }
 
-  fs::path dir_;
-  bool table_loaded_ = false;
-  fs::file_time_type table_mtime_ = fs::file_time_type::min();
-  fs::file_time_type enabled_mtime_ = fs::file_time_type::min();
+  std::unique_ptr<tcf_config::Reloader> reloader_;
+  std::thread worker_;
+  std::mutex worker_mu_;
+  std::condition_variable worker_cv_;
+  bool stop_ = false;
   using Clock = std::chrono::steady_clock;
-  Clock::time_point started_, last_reload_, last_report_;
+  Clock::time_point started_, last_report_;
 };
 
 Provider g_provider;

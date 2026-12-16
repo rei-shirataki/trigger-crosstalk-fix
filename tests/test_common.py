@@ -79,17 +79,46 @@ def basic_tests():
     base = Path(tempfile.mkdtemp(prefix="tcf_migrate_"))
     try:
         old, new = base / tc.LEGACY_DIR_NAME, base / tc.APP_DIR_NAME
-        check(not tc.migrate_legacy_dir(old, new) and not new.exists(), "旧フォルダが無ければ何もしない")
+        check(tc.migrate_legacy_dir(old, new) == tc.NOT_NEEDED and not new.exists(), "旧フォルダが無ければ何もしない")
         (old / "sub").mkdir(parents=True)
         (old / "table.txt").write_text("hand left\n", encoding="utf-8")
         (old / "sub" / "x.txt").write_text("x", encoding="utf-8")
-        check(tc.migrate_legacy_dir(old, new) and (new / "table.txt").read_text(encoding="utf-8") == "hand left\n"
+        check(tc.migrate_legacy_dir(old, new) == tc.MIGRATED
+              and (new / "table.txt").read_text(encoding="utf-8") == "hand left\n"
               and (new / "sub" / "x.txt").exists(), "新フォルダが無ければ旧フォルダの中身をコピーする")
         check((old / "table.txt").exists(), "旧フォルダは消さずに残す")
         check(not any(p.name.startswith(new.name + ".migrating") for p in base.iterdir()), "一時フォルダを残さない")
         (new / "table.txt").write_text("hand right\n", encoding="utf-8")
-        check(not tc.migrate_legacy_dir(old, new) and (new / "table.txt").read_text(encoding="utf-8") == "hand right\n",
-              "新フォルダがあれば上書きしない")
+        check(tc.migrate_legacy_dir(old, new) == tc.NOT_NEEDED
+              and (new / "table.txt").read_text(encoding="utf-8") == "hand right\n", "新フォルダがあれば上書きしない")
+
+        # コピーに失敗したら新フォルダを作らず、旧フォルダを使い、次の起動でもう一度試す (#21)
+        shutil.rmtree(new)
+        real_copytree = tc.shutil.copytree
+
+        def broken_copytree(*a, **k):
+            raise OSError("disk full")
+        tc.shutil.copytree = broken_copytree
+        try:
+            check(tc.migrate_legacy_dir(old, new) == tc.MIGRATION_FAILED and not new.exists()
+                  and not any(p.name.startswith(new.name + ".migrating") for p in base.iterdir()),
+                  "コピーに失敗したら新フォルダも一時フォルダも残さない")
+            saved_env = {k: os.environ.get(k) for k in ("TCF_DIR", "LOCALAPPDATA")}
+            os.environ.pop("TCF_DIR", None)
+            os.environ["LOCALAPPDATA"] = str(base)
+            try:
+                check(tc.config_dir() == old and not new.exists(),
+                      "引き継ぎに失敗したら、新フォルダを作らずに旧フォルダを使う")
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+        finally:
+            tc.shutil.copytree = real_copytree
+        check(tc.migrate_legacy_dir(old, new) == tc.MIGRATED and (new / "table.txt").exists(),
+              "失敗したあとでも、次に試せば引き継げる")
 
         saved = {k: os.environ.get(k) for k in ("TCF_DIR", "LOCALAPPDATA")}
         shutil.rmtree(new)

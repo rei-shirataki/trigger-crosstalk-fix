@@ -18,32 +18,45 @@ APP_DIR_NAME = "TriggerCrosstalkFix"
 LEGACY_DIR_NAME = "TriggerDriftComp"  # 改名前の設定フォルダ。測定結果を引き継ぐために見る
 
 
+MIGRATED, NOT_NEEDED, MIGRATION_FAILED = "migrated", "not_needed", "failed"
+
+
 def migrate_legacy_dir(old, new):
-    """新しいフォルダが無く、古いフォルダがあれば、中身ごとコピーする。コピーしたら True。
+    """新しいフォルダが無く、古いフォルダがあれば、中身ごとコピーする。
+    戻り値: MIGRATED(コピーした) / NOT_NEEDED(新しいフォルダがある・古いフォルダが無い) /
+    MIGRATION_FAILED(新しいフォルダは作っていない。次の起動でもう一度試す)。
     一時フォルダへコピーしてから名前を変えるので、途中で失敗しても半端な新フォルダは残らない。
-    ドライバー(driver.cpp の migrate_legacy_dir)も同じことをするので、先に済んでいれば何もしない"""
+    ドライバー(driver/src/config.hpp の migrate_legacy_dir)も同じことをするので、先に済んでいれば何もしない"""
     # move にしないのは、旧ドライバーが旧フォルダのファイルを開いていると Windows では失敗するのと、
     # 旧フォルダを退避として残しておきたいから
     old, new = Path(old), Path(new)
-    if new.exists() or not old.is_dir():
-        return False
+    try:
+        if new.exists():
+            return NOT_NEEDED
+        if not old.is_dir():
+            return NOT_NEEDED
+    except OSError:  # 調べられない。あるかもしれない新フォルダを上書きしないよう、何もしない
+        return MIGRATION_FAILED
     tmp = new.with_name(f"{new.name}.migrating-{os.getpid()}")
     try:
         shutil.copytree(old, tmp)
         os.rename(tmp, new)
-        return True
+        return MIGRATED
     except OSError:
-        # ドライバーが先に作り終えていたなど。そのときは新フォルダをそのまま使う
         shutil.rmtree(tmp, ignore_errors=True)
-        return False
+        # ドライバーが先に作り終えていたなら、それを使えばよい
+        return NOT_NEEDED if new.is_dir() else MIGRATION_FAILED
 
 
 def config_dir():
+    """設定フォルダ。旧フォルダからの引き継ぎに失敗したときは、新しいフォルダを作らずに旧フォルダを返す
+    (作ると次から引き継ぎ済みとみなされ、測定結果を二度と引き継がない。ドライバーも同じく旧フォルダを読む)"""
     d = os.environ.get("TCF_DIR")
     if not d:
         base = Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
         d = base / APP_DIR_NAME
-        migrate_legacy_dir(base / LEGACY_DIR_NAME, d)
+        if migrate_legacy_dir(base / LEGACY_DIR_NAME, d) == MIGRATION_FAILED:
+            return base / LEGACY_DIR_NAME
     p = Path(d)
     p.mkdir(parents=True, exist_ok=True)
     return p

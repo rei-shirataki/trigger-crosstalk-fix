@@ -28,6 +28,11 @@ jobs:
           g++ -std=c++17 -Wall -isystem "$RUNNER_TEMP/openvr/headers" -o "$RUNNER_TEMP/test_hook" tests/test_hook.cpp
           "$RUNNER_TEMP/test_hook"
 
+      - name: C++ のテスト(設定ファイルの読み直し)
+        run: |
+          g++ -std=c++17 -Wall -o "$RUNNER_TEMP/test_config" tests/test_config.cpp
+          "$RUNNER_TEMP/test_config"
+
       - name: フィットと補正コア
         run: |
           g++ -std=c++17 -Wall -o "$RUNNER_TEMP/test_compensate" tests/test_compensate.cpp

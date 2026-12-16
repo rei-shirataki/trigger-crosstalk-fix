@@ -144,7 +144,7 @@ SteamVR のログ `C:\Program Files (x86)\Steam\logs\vrserver.txt` で `[Trigger
 
 このツールは以前 `TriggerDriftComp` という名前でした。旧版を使っていた場合は、次のように引き継がれます。
 
-- **測定結果**: 新しい設定フォルダ `%LOCALAPPDATA%\TriggerCrosstalkFix\` が無ければ、設定画面かドライバーの起動時に、旧フォルダ `%LOCALAPPDATA%\TriggerDriftComp\` の中身をコピーします。測定し直す必要はありません。旧フォルダは消さずに残すので、不要になったら手で消してください
+- **測定結果**: 新しい設定フォルダ `%LOCALAPPDATA%\TriggerCrosstalkFix\` が無ければ、設定画面かドライバーの起動時に、旧フォルダ `%LOCALAPPDATA%\TriggerDriftComp\` の中身をコピーします。測定し直す必要はありません。旧フォルダは消さずに残すので、不要になったら手で消してください。コピーに失敗したときは新しいフォルダを作らずに旧フォルダをそのまま使い、次の起動でもう一度コピーを試します
 - **ドライバーの登録**: 旧ドライバー `triggerdriftcomp` が登録されたままだと、新旧の両方が補正して二重にかかります。設定画面は旧版の登録を見つけると「ドライバー未登録」と表示するので、ポップアップの「登録する」を押してください。新版を登録し、旧版の登録を外します。`install.bat` で手動登録したときは旧版を外さないので、先に旧版のフォルダの `uninstall.bat` を実行してください
 
 ## テスト(Linux と Windows(MSVC)で実施済み)
@@ -152,6 +152,7 @@ SteamVR のログ `C:\Program Files (x86)\Steam\logs\vrserver.txt` で `[Trigger
 ```
 g++ -std=c++17 -isystem <openvr/headers> -o test_hook tests/test_hook.cpp && ./test_hook      # フック本体
 g++ -std=c++17 -o test_compensate tests/test_compensate.cpp && ./test_compensate table.txt    # 補正コア
+g++ -std=c++17 -o test_config tests/test_config.cpp && ./test_config                         # 設定ファイルの読み直しと旧フォルダの引き継ぎ
 python3 tests/gen_synth.py synth.csv && python3 tools/fit.py --csv synth.csv --out table.txt   # フィット
 python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り、複数プロセスの同時保存
 python3 tests/test_ui_server.py                                                                # 録画の同時開始・中断と保存の競合、API の入力検証
