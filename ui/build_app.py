@@ -63,6 +63,24 @@ sub("""  btnReset.addEventListener('click', () => {
     if (LIVE) { liveReset(); return; }
     profiles[currentHand].stepsDone = [false, false, false];""")
 
+# 5a. 手順4(任意): 途中まで倒したままトリガーを引く。デザインの手順ボタンと同じ部品を1つ足す
+sub("""            <span class="step-text">トリガーを引いたままスティックで円を描く</span>
+            <span class="step-state">選択中</span>
+          </button>
+""", """            <span class="step-text">トリガーを引いたままスティックで円を描く</span>
+            <span class="step-state">選択中</span>
+          </button>
+
+          <button type="button" class="step-item" data-step="3">
+            <span class="step-num">4</span>
+            <span class="step-text">(任意)スティックを途中まで倒して止めたまま、トリガーを引いて戻す。向きを変えて8方向くらい</span>
+            <span class="step-state">未測定</span>
+          </button>
+""")
+# 「n / 3 完了」は必須の手順1〜3だけを数える(手順4は任意)
+sub("    const doneCount = p.stepsDone.filter(Boolean).length;",
+    "    const doneCount = p.stepsDone.slice(0, 3).filter(Boolean).length;")
+
 # 5b. ライブでは事実と合わなくなるモック時代の文言だけを直す(レイアウト・色は変えない)
 sub('<span class="well-caption">スティック位置 (ドラッグでテスト)</span>',
     '<span class="well-caption">スティック位置 (コントローラーの実測値)</span>')
@@ -224,7 +242,7 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
     const i = Math.min(arr.length - 2, Math.floor(p));
     return arr[i] + (arr[i + 1] - arr[i]) * (p - i);
   };
-  const STEP_PHASES = ['pull', 'circle0', 'circle1'];
+  const STEP_PHASES = ['pull', 'circle0', 'circle1', 'hold'];
   const HAND_LABEL = { left: '左手', right: '右手' };
   let liveRaw = { x: 0, y: 0 };
   let liveCorr = { x: 0, y: 0 };
@@ -341,9 +359,12 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
     if (r.error) { showToast(r.error); return; }
     profiles[hand].dirty = false;
     await refreshStatus();
+    if (r.warning) { showToast(r.warning); return; }
     const tilt = !r.tilt ? '' : !r.tilt.ok ? '。位置依存あり、補正は完全には効きません'
       : r.tilt.decided === false ? '。位置依存は判定できませんでした' : '';
-    showToast(`${profiles[hand].label}のテーブルを保存しました。ずれ ${r.before_max.toFixed(3)} → ${r.after_max.toFixed(3)}${tilt}`);
+    const hold = !r.hold ? '' : r.hold.written ? `。位置依存の補正も入れました(倒した位置のずれ ${r.hold.before.toFixed(3)} → ${r.hold.after.toFixed(3)})`
+      : r.hold.ring_max !== null ? '。手順4では位置依存は見つかりませんでした' : `。手順4は使えませんでした: ${r.hold.note}`;
+    showToast(`${profiles[hand].label}のテーブルを保存しました。ずれ ${r.before_max.toFixed(3)} → ${r.after_max.toFixed(3)}${tilt}${hold}`);
   }
 
   async function liveReset() {
@@ -446,7 +467,7 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
       p.offY = [];
       p.driftX = (t) => interp(p.offX, t);
       p.driftY = (t) => interp(p.offY, t);
-      p.stepsDone = [false, false, false];
+      p.stepsDone = [false, false, false, false];
       p.dirty = false;
     }
     activeStep = 0;

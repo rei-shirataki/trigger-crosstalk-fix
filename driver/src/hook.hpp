@@ -43,7 +43,7 @@ enum class Kind { Other, JoyX, JoyY, Trigger };
 constexpr const wchar_t* kRawShmName = L"TriggerDriftComp_Raw";
 constexpr uint32_t kRawMagic = 0x52434454;  // "TDCR"
 // 2 から seq を seqlock として使う。1 のときの画面(古い exe)は seq を見ないので、そのまま読める
-constexpr uint32_t kRawVersion = 2;
+constexpr uint32_t kRawVersion = 3;  // 3: table.txt の ring 行を読める(配置は 2 と同じ)
 #pragma pack(push, 1)
 struct RawShared {
   uint32_t magic;

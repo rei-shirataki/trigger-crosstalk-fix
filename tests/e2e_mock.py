@@ -77,7 +77,7 @@ try:
     st = get("/api/status")
     check(st["enabled"] and not (Path(tmp) / "enabled.restore").exists(),
           "前回の録画中に止まったままの補正は、起動時にオンへ戻す")
-    check(st["enabled"] and st["hands"]["left"]["steps"] == [False] * 3, "起動直後: オン・未測定")
+    check(st["enabled"] and st["hands"]["left"]["steps"] == [False] * 4, "起動直後: オン・未測定")
     html = urllib.request.urlopen(BASE + "/").read().decode()
     check("const LIVE = true" in html and "TriggerDriftComp" in html, "画面(app.html)が配信される")
 
@@ -132,12 +132,13 @@ try:
     check(s["ok"], "pull の録画が成功: " + s["message"])
     check(get("/api/status")["enabled"], "録画が終わっても補正はオンのまま")
 
-    for phase in ("circle0", "circle1"):
-        s = record("left", phase, 8)
+    # hold の擬似コントローラーは5秒ごとに向きを変えるので、36秒で6〜7方向(片側に寄らない)
+    for phase, sec in (("circle0", 8), ("circle1", 8), ("hold", 36)):
+        s = record("left", phase, sec)
         check(s["ok"], f"{phase} の録画が成功: {s['message']}")
 
     st = get("/api/status")["hands"]["left"]
-    check(st["steps"] == [True, True, True], "3ステップとも記録済み")
+    check(st["steps"] == [True] * 4, "4ステップとも記録済み")
     check(len(st["off_x"]) == 33 and not st["applied"], "プレビューのテーブルがあり、まだ未適用")
     check(abs(st["off_x"][-1] - 0.10) < 0.02 and abs(st["off_y"][-1] + 0.06) < 0.02,
           f"トリガー全開のずれ量を推定できた (x={st['off_x'][-1]:+.3f}, y={st['off_y'][-1]:+.3f}; 真値 +0.100/-0.060)")
@@ -158,7 +159,12 @@ try:
     code, r = post("/api/apply", {"hand": "left"})
     check(code == 200 and r["after_max"] < r["before_max"] * 0.2,
           f"適用: ずれ {r['before_max']:.3f} → {r['after_max']:.3f}")
-    check(r["tilt"] and r["tilt"]["dev"] < 0.03, "位置依存の確認が通る")
+    h = r["hold"]
+    check(h and h["written"] and h["after"] < h["before"] * 0.3,
+          f"手順4から位置依存の補正を作れた: 倒した位置のずれ {h['before']:.4f} → {h['after']:.4f} ({h['note']})" if h and h['ring_max'] else f"手順4から位置依存の補正を作れた: {h}")
+    check(r["tilt"] and r["tilt"]["decided"] and r["tilt"]["ok"],
+          f"位置依存の分も引くと、円の記録での確認が通る (差 {r['tilt'] and r['tilt']['dev']:.4f})")
+    check(r["warning"] is None, "擬似ドライバーでは古いドライバーの警告を出さない")
     check(get("/api/status")["hands"]["left"]["applied"], "テーブルが適用済みになる")
 
     time.sleep(0.5)  # 擬似ドライバーが table.txt を読み直すのを待つ(実機のドライバーも最大1秒かかる)
@@ -180,9 +186,9 @@ try:
         print("skip: TDC_TEST_COMPENSATE が無いので C++ コアでの読み込みは確かめない")
 
     # 右手は別: まだ何も無い
-    check(get("/api/status")["hands"]["right"]["steps"] == [False] * 3, "右手は未測定のまま")
+    check(get("/api/status")["hands"]["right"]["steps"] == [False] * 4, "右手は未測定のまま")
     post("/api/reset", {"hand": "left"})
-    check(get("/api/status")["hands"]["left"]["steps"] == [False] * 3, "リセットで測定データが消える")
+    check(get("/api/status")["hands"]["left"]["steps"] == [False] * 4, "リセットで測定データが消える")
     check(get("/api/status")["hands"]["left"]["applied"], "リセットしても適用済みテーブルは残る")
 finally:
     srv.terminate()

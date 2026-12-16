@@ -26,9 +26,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit  # noqa: E402
-from tdc_common import (HANDS, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
+from tdc_common import (HANDS, RAW_RING_VERSION, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
                         get_enabled as _get_enabled, pause_enabled, resume_enabled, save_phase_rows,
                         set_enabled as _set_enabled)
 
@@ -44,9 +46,11 @@ PHASES = {
     "pull": ("スティックを離して、トリガーをゆっくり引いて戻す。引き切ったら強弱をつけて握り込む", 24.0),
     "circle0": ("トリガーを離して、スティックを端まで倒して円を描く", 16.0),
     "circle1": ("トリガーを引いたまま、スティックを端まで倒して円を描く", 16.0),
+    "hold": ("(任意)スティックを途中まで倒して止めたまま、トリガーをゆっくり引いて戻す。向きを変えて8方向くらい繰り返す", 48.0),
 }
-STEP_ORDER = ["pull", "circle0", "circle1"]
+STEP_ORDER = ["pull", "circle0", "circle1", "hold"]
 COUNTDOWN = 3.0
+MOCK_POS_K = 0.8  # 擬似コントローラーの位置依存の強さ
 RATE = 90.0
 # pull でスティックに触れていたとみなす、静止時の中心からの距離と、その割合。
 # ずれは握り込みを含めて 0.2 程度を想定(gen_synth.py と README の sat 例)。実機でそれより大きいなら広げること
@@ -84,6 +88,20 @@ def table_offsets(hand):
         elif k == "off_y":
             oy = [float(v) for v in rest]
     return (ox, oy) if ox and oy else None
+
+
+def table_ring(hand):
+    """適用済み table.txt の ring(fit.ring_offset に渡せる形)。無ければ None"""
+    b = fit.read_existing(str(TABLE_PATH)).get(hand) or []
+    vals = {line.split()[0]: line.split()[1:] for line in b}
+    if "ring" not in vals or "ring_x" not in vals or "ring_y" not in vals or "bins" not in vals:
+        return None
+    r, dirs, bins = float(vals["ring"][0]), int(vals["ring"][1]), int(vals["bins"][0])
+
+    def grid(k):
+        v = [float(x) for x in vals[k]]
+        return [v[i * bins:(i + 1) * bins] for i in range(dirs)]
+    return {"r": r, "x": grid("ring_x"), "y": grid("ring_y")}
 
 
 def lerp_table(arr, t):
@@ -208,6 +226,7 @@ class Reader:
         self.latest = {h: self.disconnected() for h in HANDS}
         self.vr_ok = False
         self.message = ""
+        self.driver_version = None  # 動いているドライバーの共有メモリの version。分からなければ None
 
     @staticmethod
     def disconnected():
@@ -256,6 +275,7 @@ class VrReader(Reader):
                             trig = float(st.rAxis[self.trigger_axis].x)
                             s = {"connected": True, "trigger": trig, "x": float(ax.x), "y": float(ax.y),
                                  "raw_x": float(ax.x), "raw_y": float(ax.y), "raw_trigger": trig, "raw_ok": False}
+                            self.driver_version = shm.version()
                             raw = shm.get(hand)
                             if raw:
                                 # トリガーも共有メモリの値を使い、スティックと同じ瞬間の組にする
@@ -276,7 +296,8 @@ class VrReader(Reader):
 
 class MockReader(Reader):
     """実機なしで全体を試すための擬似コントローラーと擬似ドライバー。
-    ずれは 0.10 t^2 / -0.06 t (右手は符号反転)。適用済みテーブルがあれば、ドライバーと同じように引き算する"""
+    ずれは 0.10 t^2 / -0.06 t (右手は符号反転)に、倒した位置で (1 + MOCK_POS_K·x) 倍になる位置依存を掛けたもの。
+    適用済みテーブルがあれば、ドライバーと同じように引き算する(ring も。握り込みのデッドゾーンは模擬しない)"""
 
     def __init__(self, recorder_getter):
         super().__init__()
@@ -286,18 +307,22 @@ class MockReader(Reader):
         self._cache = {}
         threading.Thread(target=self.loop, daemon=True).start()
 
-    def true_drift(self, hand, t):
-        k = 1.0 if hand == "left" else -1.0
+    def true_drift(self, hand, t, sx=0.0):
+        k = (1.0 if hand == "left" else -1.0) * (1 + MOCK_POS_K * sx)
         return k * 0.10 * t * t, k * -0.06 * t
 
-    def driver_offset(self, hand, t):
+    def driver_offset(self, hand, t, rx, ry):
         if not get_enabled():
             return 0.0, 0.0
         mt = TABLE_PATH.stat().st_mtime if TABLE_PATH.exists() else None
         if self._cache.get("mt") != mt:
-            self._cache = {"mt": mt, **{h: table_offsets(h) for h in HANDS}}
-        off = self._cache.get(hand)
-        return (lerp_table(off[0], t), lerp_table(off[1], t)) if off else (0.0, 0.0)
+            self._cache = {"mt": mt, **{h: (table_offsets(h), table_ring(h)) for h in HANDS}}
+        off, ring = self._cache.get(hand, (None, None))
+        if not off:
+            return 0.0, 0.0
+        sx, sy = lerp_table(off[0], t), lerp_table(off[1], t)
+        ex, ey = fit.ring_offset(ring, t, rx - sx, ry - sy)
+        return sx + float(ex), sy + float(ey)
 
     def loop(self):
         while True:
@@ -312,11 +337,17 @@ class MockReader(Reader):
                     t, sx, sy = 0.0, 0.95 * math.cos(a), 0.95 * math.sin(a)
                 elif phase == "circle1":
                     t, sx, sy = 1.0, 0.95 * math.cos(a), 0.95 * math.sin(a)
+                elif phase == "hold":
+                    # 5秒ごとに 45° ずつ向きを変え、0.5 倒したまま、前後 0.8 秒は離してトリガーを1往復
+                    k, u = divmod(now, 5.0)
+                    ang = math.radians(45 * k)
+                    t = 0.0 if not 0.8 <= u < 4.2 else 0.5 - 0.5 * math.cos(2 * math.pi * (u - 0.8) / 3.4)
+                    sx, sy = 0.5 * math.cos(ang), 0.5 * math.sin(ang)
                 else:
                     t, sx, sy = 0.5 - 0.5 * math.cos(2 * math.pi * now / 8.0), 0.0, 0.0
-                dx, dy = self.true_drift(hand, t)
-                ox, oy = self.driver_offset(hand, t)
+                dx, dy = self.true_drift(hand, t, sx)
                 rx, ry = max(-1, min(1, sx + dx)), max(-1, min(1, sy + dy))
+                ox, oy = self.driver_offset(hand, t, rx, ry)
                 self.latest[hand] = {"connected": True, "trigger": t,
                                      "x": max(-1, min(1, rx - ox)), "y": max(-1, min(1, ry - oy)),
                                      "raw_x": rx, "raw_y": ry, "raw_trigger": t, "raw_ok": True}
@@ -405,6 +436,13 @@ class Recorder:
             return "トリガーを離したままにできていません。もう一度記録してください"
         if self.phase in ("circle0", "circle1") and r_max < 0.6:
             return "スティックを端まで倒せていません。もう一度記録してください"
+        if self.phase == "hold":
+            segs, dropped = fit.segment_hold(np.array([(tr, x, y) for _, tr, x, y in rows]))
+            # 向きの散らばりだけを見たいので、テーブルは 0 で試す
+            ring, note = fit.fit_ring(segs, [0.0] * 33, [0.0] * 33)
+            if ring is None:
+                moved = f"(スティックが動いた・倒し具合が範囲外などで使えなかった往復が {dropped} 回)" if dropped else ""
+                return f"{note}{moved}。もう一度記録してください"
         return None
 
     @staticmethod
@@ -501,7 +539,18 @@ def api_post(path, body):
                 ox, oy, d, tilt = fit.apply_hand(str(CSV_PATH), str(TABLE_PATH), hand)
             except ValueError as e:
                 return {"error": str(e)}, 400
-        res = {"before_max": d["before_max"], "after_max": d["after_max"], "samples": d["samples"], "tilt": None}
+        res = {"before_max": d["before_max"], "after_max": d["after_max"], "samples": d["samples"], "tilt": None,
+               "hold": None, "warning": None}
+        hd = d.get("hold")
+        if hd:
+            res["hold"] = {"segments": hd["segments"], "dropped": hd["dropped"], "note": hd["note"],
+                           "ring_max": hd["ring"]["max"] if hd["ring"] else None, "written": d["ring"] is not None,
+                           "before": hd["before"], "after": hd["after"]}
+        ver = STATE.reader.driver_version
+        if d["ring"] is not None and ver is not None and ver < RAW_RING_VERSION:
+            # 古いドライバーは ring 行のあるテーブルを丸ごと捨てて、補正が止まる
+            res["warning"] = ("動いているドライバーが古く、位置依存の補正を読めません。"
+                              "ドライバーを更新して SteamVR を再起動してください")
         if tilt:
             # ok は「位置依存ありと言えるほどの差が無い」。判定できたかどうかは decided で別に返す
             res["tilt"] = {"dev": tilt[0], "sectors": tilt[1], "ok": fit.tilt_ok(tilt[0], tilt[2]),
