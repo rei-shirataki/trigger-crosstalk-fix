@@ -164,7 +164,8 @@ LEGACY_DRIVER_NAME = "triggerdriftcomp"
 
 
 def _legacy_entries(ext):
-    return [e for e in ext if os.path.basename(_norm(e).rstrip("\\/")) == LEGACY_DRIVER_NAME]
+    # os.path.basename は Linux だと \ で区切らないので、テストを CI(Linux)でも通すために両方で区切る
+    return [e for e in ext if str(e).rstrip("\\/").replace("\\", "/").rsplit("/", 1)[-1].lower() == LEGACY_DRIVER_NAME]
 
 
 def driver_status():
