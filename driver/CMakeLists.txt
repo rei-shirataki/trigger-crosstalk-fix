@@ -22,8 +22,20 @@ if(MSVC)
 endif()
 
 # SteamVR が探す配置: <ドライバーのフォルダ>/driver.vrdrivermanifest と bin/win64/driver_<名前>.dll
+# 以前は DLL の POST_BUILD でマニフェストもコピーしていたが、それだとマニフェストだけ変えたときは
+# DLL が作り直されず、古いマニフェストが残る。マニフェストは自身を入力にしたコマンドでコピーし、
+# DLL とマニフェストの両方に依存する package ターゲットを ALL に入れて、どちらが変わっても揃える
 set(PKG "${CMAKE_BINARY_DIR}/package/triggercrosstalkfix")
-add_custom_command(TARGET driver_triggercrosstalkfix POST_BUILD
+set(PKG_MANIFEST "${PKG}/driver.vrdrivermanifest")
+add_custom_command(OUTPUT "${PKG_MANIFEST}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${PKG}"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/driver.vrdrivermanifest" "${PKG_MANIFEST}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/driver.vrdrivermanifest"
+  COMMENT "driver.vrdrivermanifest をパッケージへコピー"
+  VERBATIM)
+add_custom_target(package_driver ALL
   COMMAND ${CMAKE_COMMAND} -E make_directory "${PKG}/bin/win64"
-  COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:driver_triggercrosstalkfix>" "${PKG}/bin/win64/"
-  COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/driver.vrdrivermanifest" "${PKG}/")
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:driver_triggercrosstalkfix>" "${PKG}/bin/win64/"
+  DEPENDS driver_triggercrosstalkfix "${PKG_MANIFEST}"
+  COMMENT "パッケージ (${PKG}) を揃える"
+  VERBATIM)
