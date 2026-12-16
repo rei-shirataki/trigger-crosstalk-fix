@@ -182,5 +182,38 @@ check(d["ring"] is not None and any(l.startswith("ring ") for l in fit.fmt_block
 _, _, d, _ = fit.process_hand(table_data(lin_drift), "left", allow_ring=False)
 check(d["ring"] is None and d["hold"]["skipped"], "ドライバーが ring を読めないなら、位置依存があっても書かない")
 
+
+# 両手に ring がある状態で古いドライバーに戻し、片手だけ保存し直す (#23)
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+
+import tcf_common  # noqa: E402
+
+tmpd = Path(tempfile.mkdtemp(prefix="tcf_fit_"))
+try:
+    csv_path, tbl_path = tmpd / "samples.csv", tmpd / "table.txt"
+    data = table_data(lin_drift)
+    for hand in ("left", "right"):
+        for (_, phase), a in data.items():
+            tcf_common.save_phase_rows(csv_path, hand, phase,
+                                       [(hand, phase, f"{i / 90:.4f}", f"{t:.5f}", f"{x:.5f}", f"{y:.5f}")
+                                        for i, (t, x, y) in enumerate(a)])
+    for hand in ("left", "right"):
+        fit.apply_hand(str(csv_path), str(tbl_path), hand)
+    blocks = fit.read_existing(str(tbl_path))
+    check(all(any(l.startswith("ring ") for l in blocks[h]) for h in ("left", "right")), "ring 対応版で両手に ring を書いた")
+    _, _, d, _ = fit.apply_hand(str(csv_path), str(tbl_path), "left", allow_ring=False)
+    lines = tbl_path.read_text(encoding="utf-8").splitlines()
+    blocks = fit.read_existing(str(tbl_path))
+    check(not any(l.split()[0] in fit.RING_KEYS for l in lines if l and not l.startswith("#")),
+          "古いドライバー向けに片手だけ保存し直すと、反対の手の ring も消える")
+    check(d["ring_stripped"] == ["right"], f"反対の手から外したことを返す: {d['ring_stripped']}")
+    check({l.split()[0] for l in blocks["right"]} >= {"hand", "bins", "off_x", "off_y"},
+          "反対の手の ring 以外の行(off_x など)は残す")
+    _, _, d, _ = fit.apply_hand(str(csv_path), str(tbl_path), "left", allow_ring=False)
+    check(d["ring_stripped"] == [], "外すものが無ければ何も返さない")
+finally:
+    shutil.rmtree(tmpd, ignore_errors=True)
+
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)

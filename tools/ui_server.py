@@ -680,9 +680,16 @@ def api_post(path, body):
             res["hold"] = {"segments": hd["segments"], "dropped": hd["dropped"], "note": hd["note"],
                            "ring_max": hd["ring"]["max"] if hd["ring"] else None, "written": d["ring"] is not None,
                            "before": hd["before"], "after": hd["after"]}
+        warnings = []
         if hd and hd["skipped"]:
-            res["warning"] = ("動いているドライバーが古く位置依存の補正を読めないので、その分は入れずに保存しました。"
-                              "ドライバーを更新して SteamVR を再起動してから、もう一度保存してください")
+            warnings.append("動いているドライバーが古く位置依存の補正を読めないので、その分は入れずに保存しました。"
+                            "ドライバーを更新して SteamVR を再起動してから、もう一度保存してください")
+        if d.get("ring_stripped"):
+            names = "・".join("左手" if h == "left" else "右手" for h in d["ring_stripped"])
+            warnings.append(f"動いているドライバーが古いので、{names}のテーブルからも位置依存の補正を外しました"
+                            "(残すと古いドライバーはテーブル全体を読めず、両手とも補正が止まります)。"
+                            f"ドライバーを更新したら、{names}ももう一度保存してください")
+        res["warning"] = " ".join(warnings) or None
         if tilt:
             # ok は「位置依存ありと言えるほどの差が無い」。判定できたかどうかは decided で別に返す
             res["tilt"] = {"dev": tilt[0], "sectors": tilt[1], "ok": fit.tilt_ok(tilt[0], tilt[2]),

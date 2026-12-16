@@ -527,6 +527,15 @@ def fmt_block(hand, ox, oy, zone=None, ring=None):
     return out
 
 
+RING_KEYS = ("ring", "ring_x", "ring_y")
+
+
+def strip_ring(block):
+    """ブロックから位置依存の分(ring 行)を外す。外したら True も返す"""
+    kept = [line for line in block if line.split()[0] not in RING_KEYS]
+    return kept, len(kept) != len(block)
+
+
 def write_blocks(path, blocks):
     lines = ["# triggercrosstalkfix table v1 (fit.py で生成)"]
     for hand in ("left", "right"):
@@ -538,13 +547,21 @@ def write_blocks(path, blocks):
 
 def apply_hand(csv_path, table_path, hand, bins=33, allow_ring=True):
     """samples.csv から hand のテーブルを作り、table_path にその手の分だけ書く(他の手は保つ)。
-    allow_ring=False なら位置依存の分(ring 行)は書かない"""
+    allow_ring=False(動いているドライバーが ring を読めない)なら、位置依存の分(ring 行)は書かない。
+    そのときは反対の手の既存のブロックからも ring 行を外す。古いドライバーは ring 行が1つでもあるとファイル全体を
+    読めず、両手とも補正が止まるため。外した手は d["ring_stripped"] に入る"""
     data = load(csv_path)
     ox, oy, d, tilt = process_hand(data, hand, bins, allow_ring)
+    d["ring_stripped"] = []
     # 読んでから置き換えるまでをロックする。しないと、同時に保存した別のプロセスの反対の手を消す
     with file_lock(table_path):
         blocks = read_existing(table_path)
         blocks[hand] = fmt_block(hand, ox, oy, d["sat"], d["ring"])
+        if not allow_ring:
+            for h in list(blocks):
+                blocks[h], stripped = strip_ring(blocks[h])
+                if stripped and h != hand:
+                    d["ring_stripped"].append(h)
         write_blocks(table_path, blocks)
     return ox, oy, d, tilt
 
