@@ -113,6 +113,28 @@ try:
           "登録し直すと旧版だけが外れ、新版と他のドライバーは残る")
     check(get("/api/status")["driver"]["registered"], "旧版を外したあとは登録済みと判定される")
 
+    # 登録の解除(アンインストール)
+    moved = "D:\\moved\\driver\\triggercrosstalkfix"   # exe のフォルダを動かす前の古い場所
+    data = json.loads(paths.read_text())
+    data["external_drivers"] += [legacy, moved]
+    paths.write_text(json.dumps(data))
+    code, r = post("/api/driver/unregister", {})
+    ext = json.loads(paths.read_text())["external_drivers"]
+    check(code == 200 and r["unregistered"] and r["method"] == "json" and ext == ["C:/other"]
+          and set(r["removed"]) == {str(drv.resolve()), legacy, moved},
+          "解除すると新版・旧版・古い場所の登録が外れ、他のドライバーは残る")
+    check(json.loads(paths.read_text())["config"] == ["C:/x"], "解除しても他の項目を壊さない")
+    d = get("/api/status")["driver"]
+    check(not d["registered"] and d["dir_found"], "解除したあとは未登録と判定される")
+    code, r = post("/api/driver/unregister", {})
+    check(code == 200 and r.get("already") and r["removed"] == [], "もう一度解除しても何も起きない")
+    code, r = post("/api/driver/register", {})
+    check(code == 200 and get("/api/status")["driver"]["registered"], "解除したあと登録し直せる")
+    paths.rename(paths.with_name("away"))
+    code, r = post("/api/driver/unregister", {})
+    check(code == 200 and r.get("already"), "openvrpaths.vrpath が無ければ解除は何もせず成功する")
+    paths.with_name("away").rename(paths)
+
     # セキュリティ: 別オリジン・別Host・JSON以外の POST は拒否
     code, _ = post("/api/enabled", {"enabled": False}, {"Origin": "http://evil.example"})
     check(code == 403, "別オリジンからの POST は 403")
