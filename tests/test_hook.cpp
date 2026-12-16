@@ -1,8 +1,13 @@
 // vtable フックと補正ロジックのテスト。偽の IVRDriverInput を作り、実際にフックを差し込んで確認する。
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "../driver/src/hook.hpp"
 
@@ -20,11 +25,14 @@ static int fails = 0;
 
 static bool near(float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; }
 
-// 受け取った値を記録するだけの IVRDriverInput
+// 受け取った値を記録するだけの IVRDriverInput。並行テストでも使うので、更新の記録はスレッド安全にする
 class FakeInput : public vr::IVRDriverInput {
  public:
   std::map<vr::VRInputComponentHandle_t, float> last;
   vr::VRInputComponentHandle_t next = 1;
+  std::mutex mu;
+  std::atomic<uint64_t> calls{0};
+  std::atomic<float> last_value{0.0f};
 
   vr::EVRInputError CreateBooleanComponent(vr::PropertyContainerHandle_t, const char*,
                                            vr::VRInputComponentHandle_t* h) override {
@@ -41,7 +49,12 @@ class FakeInput : public vr::IVRDriverInput {
     return vr::VRInputError_None;
   }
   vr::EVRInputError UpdateScalarComponent(vr::VRInputComponentHandle_t h, float v, double) override {
-    last[h] = v;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      last[h] = v;
+    }
+    last_value.store(v);
+    calls.fetch_add(1);
     return vr::VRInputError_None;
   }
   vr::EVRInputError CreateHapticComponent(vr::PropertyContainerHandle_t, const char*,
@@ -85,6 +98,26 @@ static Pad make_pad(vr::IVRDriverInput* in, uint64_t container) {
   in->CreateScalarComponent(container, "/input/trigger/value", &p.trig, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
   in->CreateScalarComponent(container, "/input/grip/value", &p.grip, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
   return p;
+}
+
+// スロットの書き換えを、指定した回だけ失敗させる (#17)
+static int test_writer_calls = 0;
+static int test_writer_fail_on = 0;    // この回だけ失敗
+static int test_writer_fail_from = 0;  // この回以降はずっと失敗(0 なら失敗しない)
+static tcf_hook::Hook::SlotWrite test_writer(void** e, void* expected, void* desired) {
+  ++test_writer_calls;
+  if (test_writer_calls == test_writer_fail_on || (test_writer_fail_from && test_writer_calls >= test_writer_fail_from))
+    return tcf_hook::Hook::SlotWrite::ProtectFailed;
+  return tcf_hook::Hook::default_write_slot(e, expected, desired);
+}
+
+// 後から同じスロットを差し替える、別のツールのフック。前に入っていた関数(こちらのフック)を呼ぶ
+using UpdateFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, float, double);
+static UpdateFn other_prev = nullptr;
+static int other_calls = 0;
+static vr::EVRInputError other_update(vr::IVRDriverInput* self, vr::VRInputComponentHandle_t h, float v, double t) {
+  ++other_calls;
+  return other_prev(self, h, v, t);
 }
 
 int main() {
@@ -244,11 +277,99 @@ int main() {
   late.updates = 500;  // フックより前に作られた部品の更新だけが届いている
   CHECK(!tcf_hook::Hook::diagnose(late).empty(), "更新は届くがスティックを1つも捕まえていなければ警告する");
 
-  hook.uninstall();
+  void** vt = *reinterpret_cast<void***>(in);
+  CHECK(hook.uninstall(), "uninstall はきれいに外せたら true");
   in->UpdateScalarComponent(L.jx, 0.5f, 0);
   CHECK(near(fake.last[L.jx], 0.5f), "uninstall 後は素通し(vtable が元に戻る)");
+  void* const orig_create = vt[2];
+  void* const orig_update = vt[3];
   CHECK(hook.install(in, env), "uninstall 後に再 install できる");
-  hook.uninstall();
+  CHECK(hook.uninstall() && vt[2] == orig_create && vt[3] == orig_update && !hook.pinned(),
+        "再 install のあとも元の関数に戻り、DLL は固定しない");
+
+  // ---- 差し替えの部分失敗・復旧失敗・別フックとの共存 (#17) ----
+  // 2つ目のスロット(UpdateScalarComponent)の書き換えだけ失敗させる
+  test_writer_fail_on = 2;
+  test_writer_calls = 0;
+  hook.set_slot_writer_for_test(&test_writer);
+  CHECK(!hook.install(in, env), "2つ目のスロットに書けなければ install は失敗");
+  CHECK(vt[2] == orig_create && vt[3] == orig_update && !hook.pinned(), "1つ目のスロットは元に戻り、DLL は固定しない");
+  CHECK(hook.uninstall(), "失敗した install のあとの uninstall は何もせず true");
+
+  // 2つ目が失敗し、1つ目を戻すのも失敗する: 半端に差し替わったまま残る
+  test_writer_fail_on = 2;
+  test_writer_fail_from = 3;
+  test_writer_calls = 0;
+  CHECK(!hook.install(in, env), "戻すのにも失敗すると install は失敗");
+  CHECK(vt[2] != orig_create && vt[3] == orig_update, "1つ目のスロットにはフックが残っている");
+  CHECK(hook.pinned(), "戻せなかったので DLL を固定する(固定が必要な状態になる)");
+  vr::VRInputComponentHandle_t hx = 0;
+  CHECK(in->CreateScalarComponent(400, "/input/joystick/x", &hx, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided) == vr::VRInputError_None && hx != 0,
+        "残ったフックは元の関数へ渡すだけで動く");
+  CHECK(!hook.install(in, env), "フックが残っている間は差し込み直さない(元の関数として自分を読んでしまうため)");
+  test_writer_fail_on = test_writer_fail_from = 0;  // 書けるようになった
+  CHECK(hook.uninstall() && vt[2] == orig_create, "あとで書けるようになれば uninstall で元に戻せる");
+  hook.set_slot_writer_for_test(nullptr);
+
+  // 別のフックが後から同じスロットを差し替えた(自分の関数を「元の関数」として呼ぶ)
+  CHECK(hook.install(in, env), "差し込み直せる");
+  hook.set_tables(t);
+  Pad C = make_pad(in, 100);  // 左
+  other_prev = reinterpret_cast<UpdateFn>(vt[3]);
+  CHECK(tcf_hook::Hook::default_write_slot(&vt[3], vt[3], reinterpret_cast<void*>(&other_update)) ==
+            tcf_hook::Hook::SlotWrite::Ok,
+        "別のフックを差し込む");
+  in->UpdateScalarComponent(C.trig, 1.0f, 0);
+  in->UpdateScalarComponent(C.jx, 0.5f, 0);
+  CHECK(near(fake.last[C.jx], 0.3f) && other_calls == 2, "別のフック経由でも補正が効く");
+  CHECK(!hook.uninstall(), "別のフックが上にいると uninstall は false");
+  CHECK(vt[3] == reinterpret_cast<void*>(&other_update) && vt[2] == orig_create,
+        "別のフックのスロットは上書きしない(create は自分のものなので戻す)");
+  in->UpdateScalarComponent(C.jx, 0.5f, 0);
+  CHECK(near(fake.last[C.jx], 0.5f) && other_calls == 3, "外したあとは、別のフックから呼ばれても素通しで元の関数へ渡す");
+  // 別のフックが自分を外した(元の値=自分の関数 に戻した)あとは、こちらも外せる
+  tcf_hook::Hook::default_write_slot(&vt[3], vt[3], reinterpret_cast<void*>(other_prev));
+  CHECK(hook.uninstall() && vt[3] == orig_update, "別のフックが外れれば、残っていたスロットも元に戻せる");
+
+  // ---- 並行更新と、走っている呼び出しの排出 (#17) ----
+  CHECK(hook.install(in, env), "並行テスト用に差し込む");
+  hook.set_tables(t);
+  FakeInput cf;  // 同じクラスなので、同じ(フックを差し込んだ)vtable を使う
+  vr::IVRDriverInput* cin = &cf;
+  Pad P[4];
+  for (int i = 0; i < 4; ++i) P[i] = make_pad(cin, i % 2 == 0 ? 100 : 200);
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> th;
+  for (int i = 0; i < 4; ++i) {
+    th.emplace_back([&, i] {
+      float v = 0;
+      while (!stop.load()) {
+        cin->UpdateScalarComponent(P[i].trig, v, 0);
+        cin->UpdateScalarComponent(P[i].jx, 0.5f, 0);
+        cin->UpdateScalarComponent(P[i].jy, 0.1f, 0);
+        v = v > 0.5f ? 0.0f : 1.0f;
+      }
+    });
+  }
+  std::thread tables_thread([&] {
+    for (int k = 0; k < 200; ++k) {
+      hook.set_tables(k % 2 ? t : tcf::Tables{});
+      hook.set_enabled(k % 3 != 0);
+      (void)hook.stats();
+    }
+  });
+  tables_thread.join();
+  hook.set_enabled(true);
+  hook.set_tables(t);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const bool clean = hook.uninstall();
+  CHECK(clean && hook.in_flight() == 0, "更新が続いている最中でも uninstall できて、走っていた呼び出しは終わっている");
+  stop.store(true);
+  for (auto& x : th) x.join();
+  const uint64_t n = cf.calls.load();
+  cin->UpdateScalarComponent(P[0].jx, 0.5f, 0);
+  CHECK(cf.calls.load() == n + 1 && cf.last_value.load() == 0.5f, "外したあとは元の関数が直接呼ばれる");
 
   std::printf(fails ? "FAILED (%d)\n" : "ALL PASSED\n", fails);
   return fails ? 1 : 0;

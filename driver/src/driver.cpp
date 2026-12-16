@@ -101,8 +101,12 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   }
 
   void Cleanup() override {
-    tcf_hook::Hook::instance().uninstall();
-    log_line("終了");
+    // 外せなかったとき(別のフックが後から差し替えた など)は、uninstall が DLL を固定し、理由をログに書く
+    if (tcf_hook::Hook::instance().uninstall()) {
+      log_line("終了");
+    } else {
+      log_line("終了(フックをきれいに外せなかったので、DLL は SteamVR の終了まで読み込んだままにします)");
+    }
   }
 
   const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }

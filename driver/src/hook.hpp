@@ -4,17 +4,25 @@
 // SteamVR の中(vrserver)では、各ドライバーが同じ IVRDriverInput 実装を呼ぶので、
 // この vtable を差し替えると、他のドライバー(Oculus など)が出す入力にも届く。
 // 届かない場合に備えて、フックが呼ばれた回数を stats() で見られるようにしてある。
+//
+// 外すとき(uninstall)は、スロットにまだ自分の関数が入っているときだけ元に戻す(比較交換で書く)。
+// 後から別のフックが同じスロットを差し替えていると、そのフックは自分の関数を「元の関数」として呼ぶので、
+// 戻すと鎖が切れる。そのときと、書き換えに失敗したとき、走っている呼び出しが終わらないときは、
+// DLL をアンロードされないよう固定する。vtable に DLL 内のアドレスが残ったままアンロードされると vrserver が落ちる。
+// 外したあとのフックは何もせず元の関数へ渡すだけになる。
 #pragma once
 
 #include <openvr_driver.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "../../core/compensate.hpp"
@@ -76,31 +84,105 @@ class Hook {
     return h;
   }
 
+  // vtable の1つのスロットを書き換えた結果
+  enum class SlotWrite {
+    Ok,
+    OkStillWritable,  // 書けたが、ページの保護属性を元に戻せなかった(動作には影響しない)
+    ProtectFailed,    // 書き込みを許可できなかった。スロットは変えていない
+    NotExpected,      // スロットに思っていた値が入っていなかった(別のフックが差し替えた)。変えていない
+  };
+  // entry が expected のときだけ desired に書き換える
+  using SlotWriter = SlotWrite (*)(void** entry, void* expected, void* desired);
+
+  // 差し込みに成功したら true。失敗したら vtable は元のまま(戻せなかったときは DLL を固定し、ログに書く)
   bool install(vr::IVRDriverInput* input, Env env) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (installed_ || !input) return false;
-    env_ = std::move(env);
-    vtbl_ = *reinterpret_cast<void***>(input);
-    orig_create_ = reinterpret_cast<CreateFn>(vtbl_[kSlotCreateScalar]);
-    orig_update_ = reinterpret_cast<UpdateFn>(vtbl_[kSlotUpdateScalar]);
-    open_shared();
-    if (!write_slot(kSlotCreateScalar, reinterpret_cast<void*>(&Hook::hk_create))) return false;
-    if (!write_slot(kSlotUpdateScalar, reinterpret_cast<void*>(&Hook::hk_update))) {
-      write_slot(kSlotCreateScalar, reinterpret_cast<void*>(orig_create_));
-      return false;
+    std::string warn;
+    bool ok = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (installed_ || !input) return false;
+      if (owned_[0] || owned_[1]) {
+        // 前回外せなかったフックがスロットに残っている。その状態で元の関数を読み直すと自分を呼び続ける
+        warn = "前回外せなかったフックが残っているので、差し込み直しません";
+      } else {
+        env_ = std::move(env);
+        vtbl_ = *reinterpret_cast<void***>(input);
+        orig_create_ = reinterpret_cast<CreateFn>(vtbl_[kSlotCreateScalar]);
+        orig_update_ = reinterpret_cast<UpdateFn>(vtbl_[kSlotUpdateScalar]);
+        open_shared();
+        active_.store(true);
+        if (!replace(0, reinterpret_cast<void*>(orig_create_), hook_fn(0), warn)) {
+          active_.store(false);
+        } else if (!replace(1, reinterpret_cast<void*>(orig_update_), hook_fn(1), warn)) {
+          active_.store(false);
+          // 1つ目だけ差し替わった半端な状態を戻す。戻せなければ、フックは素通しのまま残し、DLL を固定する
+          if (!replace(0, hook_fn(0), reinterpret_cast<void*>(orig_create_), warn)) pin_module(warn);
+        } else {
+          installed_ = true;
+          ok = true;
+        }
+      }
     }
-    installed_ = true;
-    return true;
+    if (!warn.empty() && env_.log) env_.log(warn);
+    return ok;
   }
 
-  void uninstall() {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!installed_) return;
-    write_slot(kSlotCreateScalar, reinterpret_cast<void*>(orig_create_));
-    write_slot(kSlotUpdateScalar, reinterpret_cast<void*>(orig_update_));
-    installed_ = false;
-    comps_.clear();
-    devs_.clear();
+  // フックを外す。きれいに外せて、走っている呼び出しも終わったら true(DLL をアンロードしてよい)。
+  // false のときは DLL を固定してあるので、アンロードされても vtable に残ったアドレスは有効なまま
+  bool uninstall(std::chrono::milliseconds drain = std::chrono::milliseconds(1000)) {
+    std::string warn;
+    bool clean = true;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!installed_ && !owned_[0] && !owned_[1]) return true;
+      active_.store(false);  // これ以降に入った呼び出しは補正せず、元の関数へ渡すだけ
+      if (owned_[1] && !replace(1, hook_fn(1), reinterpret_cast<void*>(orig_update_), warn)) clean = false;
+      if (owned_[0] && !replace(0, hook_fn(0), reinterpret_cast<void*>(orig_create_), warn)) clean = false;
+      installed_ = false;
+      comps_.clear();
+      devs_.clear();
+    }
+    // 走っている呼び出しを待つ(ロックの外で。呼び出しの中で同じロックを取るため)
+    const auto until = std::chrono::steady_clock::now() + drain;
+    while (in_flight_.load() > 0 && std::chrono::steady_clock::now() < until)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (in_flight_.load() > 0) {
+      warn += "フックの中の呼び出しが終わりません。";
+      clean = false;
+    }
+    if (!clean) {
+      std::lock_guard<std::mutex> lk(mu_);
+      pin_module(warn);
+    }
+    if (!warn.empty() && env_.log) env_.log(warn);
+    return clean;
+  }
+
+  // テスト用: スロットの書き換え方を差し替える(失敗の再現)。nullptr で既定に戻す
+  void set_slot_writer_for_test(SlotWriter w) { writer_ = w ? w : &default_write_slot; }
+  // DLL を固定したか(Windows 以外では固定せず、固定が要る状態になったかだけを覚える)
+  bool pinned() const { return pinned_.load(); }
+  // フックの中で走っている呼び出しの数
+  int in_flight() const { return in_flight_.load(); }
+
+  // 既定のスロットの書き換え。ページの書き込みを許可し、比較交換で書き、保護属性を戻す
+  static SlotWrite default_write_slot(void** entry, void* expected, void* desired) {
+#ifdef _WIN32
+    DWORD old = 0;
+    if (!VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old)) return SlotWrite::ProtectFailed;
+    const bool swapped = InterlockedCompareExchangePointer(entry, desired, expected) == expected;
+    DWORD tmp = 0;
+    const bool reprotected = VirtualProtect(entry, sizeof(void*), old, &tmp) != 0;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    void* base = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(entry) & ~static_cast<uintptr_t>(page - 1));
+    if (mprotect(base, static_cast<size_t>(page), PROT_READ | PROT_WRITE) != 0) return SlotWrite::ProtectFailed;
+    void* exp = expected;
+    const bool swapped = __atomic_compare_exchange_n(entry, &exp, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    const bool reprotected = mprotect(base, static_cast<size_t>(page), PROT_READ) == 0;
+#endif
+    if (!swapped) return SlotWrite::NotExpected;
+    return reprotected ? SlotWrite::Ok : SlotWrite::OkStillWritable;
   }
 
   void set_tables(const tcf::Tables& t) {
@@ -221,36 +303,75 @@ class Hook {
 #endif
   }
 
-  bool write_slot(int slot, void* fn) {
-    void** entry = &vtbl_[slot];
-#ifdef _WIN32
-    DWORD old = 0;
-    if (!VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old)) return false;
-    *entry = fn;
-    DWORD tmp = 0;
-    VirtualProtect(entry, sizeof(void*), old, &tmp);
-#else
-    const long page = sysconf(_SC_PAGESIZE);
-    void* base = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(entry) & ~static_cast<uintptr_t>(page - 1));
-    if (mprotect(base, static_cast<size_t>(page), PROT_READ | PROT_WRITE) != 0) return false;
-    *entry = fn;
-    mprotect(base, static_cast<size_t>(page), PROT_READ);
-#endif
+  static constexpr int kSlots[2] = {kSlotCreateScalar, kSlotUpdateScalar};
+  static constexpr const char* kSlotNames[2] = {"CreateScalarComponent", "UpdateScalarComponent"};
+
+  static void* hook_fn(int i) {
+    return i == 0 ? reinterpret_cast<void*>(&Hook::hk_create) : reinterpret_cast<void*>(&Hook::hk_update);
+  }
+
+  // スロット i を expected から desired へ書き換え、自分の関数が入っているか(owned_)を更新する。mu_ を持って呼ぶ
+  bool replace(int i, void* expected, void* desired, std::string& warn) {
+    const SlotWrite w = writer_(&vtbl_[kSlots[i]], expected, desired);
+    const std::string name = kSlotNames[i];
+    switch (w) {
+      case SlotWrite::ProtectFailed:
+        warn += name + " のスロットに書き込めませんでした。";
+        return false;
+      case SlotWrite::NotExpected:
+        warn += name + " のスロットが別のフックに差し替えられているので、書き換えませんでした。";
+        return false;
+      case SlotWrite::OkStillWritable:
+        warn += name + " のスロットのページの保護属性を戻せませんでした(動作には影響しません)。";
+        break;
+      case SlotWrite::Ok:
+        break;
+    }
+    owned_[i] = desired == hook_fn(i);
     return true;
   }
+
+  // DLL をプロセスが終わるまでアンロードされないようにする。mu_ を持って呼ぶ
+  void pin_module(std::string& warn) {
+    if (pinned_.load()) return;
+    pinned_.store(true);
+#ifdef _WIN32
+    HMODULE m = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(hook_fn(1)), &m)) {
+      warn += "DLL がアンロードされないよう固定しました。";
+    } else {
+      warn += "DLL を固定できませんでした。SteamVR を終了するまで、このドライバーを外さないでください。";
+    }
+#else
+    warn += "(DLL の固定が必要な状態です)";
+#endif
+  }
+
+  // フックの中で走っている呼び出しを数える。uninstall はこれが 0 になるのを待つ
+  struct InFlight {
+    Hook& h;
+    explicit InFlight(Hook& hook) : h(hook) { h.in_flight_.fetch_add(1); }
+    ~InFlight() { h.in_flight_.fetch_sub(1); }
+    InFlight(const InFlight&) = delete;
+    InFlight& operator=(const InFlight&) = delete;
+  };
 
   static vr::EVRInputError hk_create(vr::IVRDriverInput* self, vr::PropertyContainerHandle_t container,
                                      const char* name, vr::VRInputComponentHandle_t* handle,
                                      vr::EVRScalarType type, vr::EVRScalarUnits units) {
     Hook& h = instance();
+    InFlight g(h);
     const vr::EVRInputError r = h.orig_create_(self, container, name, handle, type, units);
-    if (r == vr::VRInputError_None && handle && name) h.on_create(container, name, *handle);
+    if (r == vr::VRInputError_None && handle && name && h.active_.load()) h.on_create(container, name, *handle);
     return r;
   }
 
   static vr::EVRInputError hk_update(vr::IVRDriverInput* self, vr::VRInputComponentHandle_t handle, float value,
                                      double time_offset) {
     Hook& h = instance();
+    InFlight g(h);
+    if (!h.active_.load()) return h.orig_update_(self, handle, value, time_offset);  // 外したあと・差し込み失敗後
     const Result r = h.transform(handle, value);
     const vr::EVRInputError e = h.orig_update_(self, handle, r.value, time_offset);
     // 元の関数を直接呼ぶので、フックには戻ってこない
@@ -344,6 +465,11 @@ class Hook {
   CreateFn orig_create_ = nullptr;
   UpdateFn orig_update_ = nullptr;
   bool installed_ = false;
+  bool owned_[2] = {false, false};      // スロットに自分の関数が入っているか(create, update)
+  std::atomic<bool> active_{false};     // false ならフックは元の関数へ渡すだけ
+  std::atomic<int> in_flight_{0};
+  std::atomic<bool> pinned_{false};
+  SlotWriter writer_ = &default_write_slot;
   RawShared* shared_ = nullptr;
   void* shm_handle_ = nullptr;  // 共有メモリはプロセスが終わるまで開いたままにする
   std::atomic<bool> enabled_{true};
