@@ -26,6 +26,18 @@
 // clamp のままだと、ずれと逆向き(例: 右上)に倒すと引く量が lo で止まって全く補正されず、
 // ずれと同じ向き(左下)では生の値が 1.0 で頭打ちなのに hi まで引いてしまい、どちらも端まで届かない。
 // 大きく倒したときの握り込みの強さは分からないので、平均的な値を引く。値は連続で跳ばない。
+// (この「状態を持たない方式」は、correct_xy に SatState を渡さないときだけ使う。ドライバーは下の方式を使う)
+//
+// 張り付いた瞬間の位置を覚える方式(SatState を渡すとき。ドライバーはこちら):
+// 倒したまま握り込むと、ずれの量と向きが倒した位置で変わり、端では外向きの分が頭打ちで消えて縁に沿う向きだけが残る。
+// 上の方式はどの位置でも中心で測った量を引くので、トリガーが 1.0 になった瞬間(まだ握り込んでいない)に
+// 補正後の値が跳び、端では引きすぎる。そこで、張り付いた瞬間の生の値 a を覚えておき、
+// そこから握り込みの向き v に動いた分だけを引く:
+//   s = clamp((x,y) - a を v に射影した量, 0, |v|)    引いたあとはトリガー 1.0 のテーブルと ring で補正する
+// v は sat の向き (dx,dy) に、幅 (hi-lo)·kSqueezeSpan を掛けたもの。端の外では外向きの成分を除く(squeeze_dir)。
+// 覚えた位置は、トリガーが kSatExit 未満に戻るまで保つ(1.0 と 254/255 の間でちらついても覚え直さない)。
+// 実際に動いた以上は引かず、張り付いた瞬間に値が跳ばない。握り込みの向きにわざと倒した分も |v| までは消える
+// (中心のデッドゾーンと同じ制約)。
 //
 // reach[i] は、記録した範囲で一番強く握り込んでも、角度 2πi/n の向きにどこまで届くか(fit.py が計算)。
 // 倒し具合 kRimStart より外側を、その向きの reach が 1.0 になるよう引き伸ばし、どの向きでも端まで届くようにする。
@@ -61,6 +73,10 @@ namespace tcf {
 constexpr float kSatTrigger = 0.9995f;
 constexpr float kSatBlend = 0.25f;  // デッドゾーンの外で mid に寄せきるまでの幅
 constexpr float kRimStart = 0.5f;   // これより外側だけを引き伸ばす
+constexpr float kSatExit = 0.98f;       // 覚えた位置を捨てるトリガーの値(張り付きから戻ったとき)
+constexpr float kSqueezeSpan = 1.5f;    // 引ける最大量 = 中心で測った握り込みの幅 × これ(端では握り込みのずれが大きいことがある)
+constexpr float kSqueezeRimEdge = 0.9f; // これより外で、握り込みの向きから外向きの成分を除き始める
+constexpr float kSqueezeRimFull = 0.97f;  // これより外では外向きの成分を全部除く(端で頭打ちしている)
 // テーブルに書ける値の絶対値の上限。スティックは [-1,1] なので、ずれ量がこれを超えるのは壊れたファイル
 constexpr float kMaxAbsValue = 2.0f;
 
@@ -158,9 +174,34 @@ inline float correct_axis(const std::vector<float>& off, float trigger, float ra
   return clampf(raw - lookup(off, trigger), -1.0f, 1.0f);
 }
 
-// 2軸まとめての補正。張り付き中で sat があればデッドゾーン、それ以外はテーブル。
-// テーブルが無効か、入力のどれかが NaN / Inf なら素通し
-inline void correct_xy(const HandTable& t, float trigger, float x, float y, float* ox, float* oy) {
+// 張り付いた瞬間の位置を覚える方式の状態。スティックごとに1つ持つ
+struct SatState {
+  bool active = false;
+  float ax = 0, ay = 0;  // 張り付いた瞬間の生の値
+};
+
+// 位置 (x,y) で握り込みによってずれる向きと、その向きに引ける最大量を、1つのベクトル (vx,vy) で返す。
+// 端に押し当てているとき、外向きの成分は頭打ちして見えないので除く(縁に沿う成分だけが残る)
+inline void squeeze_dir(const SatZone& z, float x, float y, float* vx, float* vy) {
+  const float span = std::max(z.hi - z.lo, 0.0f) * kSqueezeSpan;
+  *vx = z.dx * span;
+  *vy = z.dy * span;
+  const float r = std::hypot(x, y);
+  if (r <= kSqueezeRimEdge) return;
+  const float ux = x / r, uy = y / r;
+  const float out = *vx * ux + *vy * uy;
+  if (out <= 0) return;
+  const float k = std::min(1.0f, (r - kSqueezeRimEdge) / (kSqueezeRimFull - kSqueezeRimEdge));
+  *vx -= k * out * ux;
+  *vy -= k * out * uy;
+}
+
+// 2軸まとめての補正。
+// st を渡すと(ドライバー): 張り付いた瞬間の位置を覚えて、そこから握り込みの向きに動いた分を引いてからテーブルで補正する。
+// st が nullptr なら(状態を持たない方式): 張り付き中で sat があればデッドゾーン、それ以外はテーブル。
+// テーブルが無効か、入力のどれかが NaN / Inf なら素通し(st の状態も変えない)
+inline void correct_xy(const HandTable& t, float trigger, float x, float y, float* ox, float* oy,
+                       SatState* st = nullptr) {
   if (!t.valid() || !std::isfinite(trigger) || !std::isfinite(x) || !std::isfinite(y)) {
     *ox = x;
     *oy = y;
@@ -168,7 +209,30 @@ inline void correct_xy(const HandTable& t, float trigger, float x, float y, floa
   }
   float sx, sy, ex, ey;
   const size_t bins = t.off_x.size();
-  if (t.sat.valid && trigger >= kSatTrigger) {
+  if (st) {
+    if (!t.sat.valid) {
+      st->active = false;
+    } else if (trigger >= kSatTrigger && !st->active) {
+      st->active = true;
+      st->ax = x;
+      st->ay = y;
+    } else if (trigger < kSatExit) {
+      st->active = false;
+    }
+    if (st->active) {
+      float vx, vy;
+      squeeze_dir(t.sat, x, y, &vx, &vy);
+      const float n = std::hypot(vx, vy);
+      if (n > 1e-6f) {
+        const float p = ((x - st->ax) * vx + (y - st->ay) * vy) / n;
+        const float s = clampf(p, 0.0f, n);
+        x -= s * vx / n;
+        y -= s * vy / n;
+      }
+    }
+    sx = lookup(t.off_x, trigger);
+    sy = lookup(t.off_y, trigger);
+  } else if (t.sat.valid && trigger >= kSatTrigger) {
     const SatZone& z = t.sat;
     const float s = sat_shift(z, x * z.dx + y * z.dy - z.c);
     float cx = x - (s * z.dx - z.qo * z.dy);

@@ -58,6 +58,54 @@ int main(int argc, char** argv) {
   tcf::correct_xy(t.left, 1.0f, 0.3f, 0.0f, &ox, &oy);
   CHECK(near(ox, 0.0f) && near(oy, 0.2f), "sat が無ければ張り付き中もテーブル");
 
+  // 張り付いた瞬間の位置を覚える方式(ドライバー)。同じ st テーブル: 向き (0.6,0.8)、幅 0.08 → 引ける最大 0.12
+  {
+    tcf::SatState ss;
+    const float bx = 0.5f, by = -0.2f;  // 途中まで倒した位置(生の値)
+    tcf::correct_xy(st.left, 0.99f, bx, by, &ox, &oy, &ss);
+    CHECK(!ss.active && near(ox, bx - 0.297f) && near(oy, by - 0.297f), "SatState: 張り付く前はテーブルだけ");
+    tcf::correct_xy(st.left, 1.0f, bx, by, &ox, &oy, &ss);
+    CHECK(ss.active && near(ox, bx - 0.3f) && near(oy, by - 0.3f),
+          "SatState: 倒したまま張り付いた瞬間は、握り込みの分をまだ引かない(値が跳ばない)");
+    tcf::correct_xy(st.left, 1.0f, bx + 0.6f * 0.1f, by + 0.8f * 0.1f, &ox, &oy, &ss);
+    CHECK(near(ox, bx - 0.3f) && near(oy, by - 0.3f), "SatState: 握り込みで動いた分は消える");
+    tcf::correct_xy(st.left, 1.0f, bx + 0.6f * 0.2f, by + 0.8f * 0.2f, &ox, &oy, &ss);
+    CHECK(near(ox, bx - 0.3f + 0.6f * 0.08f) && near(oy, by - 0.3f + 0.8f * 0.08f),
+          "SatState: 引くのは幅 × kSqueezeSpan まで。超えた分はそのまま通る");
+    tcf::correct_xy(st.left, 1.0f, bx - 0.6f * 0.1f, by - 0.8f * 0.1f, &ox, &oy, &ss);
+    CHECK(near(ox, bx - 0.3f - 0.6f * 0.1f) && near(oy, by - 0.3f - 0.8f * 0.1f),
+          "SatState: 握り込みと逆向きの動きは引かない(実際に動いた以上は引かない)");
+    tcf::correct_xy(st.left, 1.0f, bx - 0.8f * 0.1f, by + 0.6f * 0.1f, &ox, &oy, &ss);
+    CHECK(near(ox, bx - 0.3f - 0.8f * 0.1f) && near(oy, by - 0.3f + 0.6f * 0.1f), "SatState: 握り込みと直交する操作はそのまま通る");
+    tcf::correct_xy(st.left, 0.99f, bx + 0.6f * 0.1f, by + 0.8f * 0.1f, &ox, &oy, &ss);
+    CHECK(ss.active && near(ox, bx - 0.297f) && near(oy, by - 0.297f),
+          "SatState: kSatExit 以上へのちらつきでは覚えた位置を保つ(覚え直して握り込みの分が残らない)");
+    tcf::correct_xy(st.left, 0.5f, bx, by, &ox, &oy, &ss);
+    CHECK(!ss.active, "SatState: トリガーを戻すと覚えた位置を捨てる");
+    tcf::correct_xy(st.left, std::nanf(""), bx, by, &ox, &oy, &ss);
+    CHECK(!ss.active && near(ox, bx) && near(oy, by), "SatState: NaN は素通しで、状態も変えない");
+    tcf::correct_xy(st.left, 1.0f, 0.0f, 0.0f, &ox, &oy, &ss);
+    tcf::correct_xy(st.left, 1.0f, 0.6f * 0.06f, 0.8f * 0.06f, &ox, &oy, &ss);
+    CHECK(near(ox, -0.3f) && near(oy, -0.3f), "SatState: 中心で握り込んだときも、これまでと同じく握り込みの分は全部消える");
+    tcf::correct_xy(t.left, 1.0f, 0.3f, 0.0f, &ox, &oy, &ss);
+    CHECK(!ss.active && near(ox, 0.0f) && near(oy, 0.2f), "SatState: sat が無ければテーブルだけ");
+  }
+  // 端に押し当てて握り込むと、外向きの分は頭打ちで消え、縁に沿ってずれる。その向きで引く
+  {
+    tcf::Tables et;
+    CHECK(tcf::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat -0.6 -0.8 0 0 0.2 0\n", et, &err),
+          "端の確認用のテーブル");
+    tcf::SatState ss;
+    tcf::correct_xy(et.left, 1.0f, -1.0f, 0.0f, &ox, &oy, &ss);
+    // 真のずれ (-0.6,-0.8)·0.25 は、左端では x が頭打ちして (0,-0.2) に見える
+    const float rx = -0.98f, ry = -0.2f;
+    tcf::correct_xy(et.left, 1.0f, rx, ry, &ox, &oy, &ss);
+    CHECK(near(ox, -1.0f, 0.01f) && near(oy, 0.0f, 0.01f), "SatState: 端では縁に沿う向きで引き、本当の位置 (-1,0) に戻る");
+    float sx2, sy2;
+    tcf::correct_xy(et.left, 1.0f, rx, ry, &sx2, &sy2);
+    CHECK(std::hypot(sx2 + 1.0f, sy2) > 0.05f, "(状態を持たない方式では、端の位置に戻らなかった)");
+  }
+
   // 外周の引き伸ばし: ずれを引かない sat (lo=hi=mid=0) に、どの向きにも 0.8 までしか届かない reach を付ける
   tcf::Tables rt;
   CHECK(tcf::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 1 0 0 0 0 0 0\nreach 0.8 0.8 0.8 0.8\n", rt, &err),
@@ -206,6 +254,18 @@ int main(int argc, char** argv) {
     }
     std::printf("握り込み補正後の残り (最大) = %.4f\n", sw);
     CHECK(sw < 0.01f, "握り込みの強さによらず 0.01 以内に戻る");
+    {  // ドライバーと同じく、張り付いた瞬間から握り込みを強めていく
+      tcf::SatState ss;
+      float sw2 = 0;
+      for (int i = 0; i <= 10; ++i) {
+        const float s = 0.05f * i / 10.0f;
+        float cx, cy;
+        tcf::correct_xy(ft.left, 1.0f, 0.004f + 0.10f + 0.6f * s, -0.003f - 0.06f + 0.8f * s, &cx, &cy, &ss);
+        sw2 = std::fmax(sw2, std::hypot(cx - 0.004f, cy + 0.003f));
+      }
+      std::printf("握り込み補正後の残り (張り付いた瞬間を覚える方式・最大) = %.4f\n", sw2);
+      CHECK(sw2 < 0.01f, "張り付いた瞬間を覚える方式でも、握り込みの強さによらず 0.01 以内に戻る");
+    }
     // gen_synth.py の位置依存: ずれは OFF(t)·(1 + x)。倒した位置で補正後に元の位置へ戻るか
     CHECK(ft.left.ring.valid(ft.left.off_x.size()), "位置依存の追加のずれ (ring) ができている");
     float pw = 0, pw_table = 0;

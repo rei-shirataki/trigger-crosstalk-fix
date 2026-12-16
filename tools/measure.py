@@ -6,7 +6,7 @@
   python measure.py --hand left --phase pull     # 手順1: スティックを離してトリガーをゆっくり引く
   python measure.py --hand left --phase circle0  # 手順2: トリガーを離してスティックで円を描く
   python measure.py --hand left --phase circle1  # 手順3: トリガーを引いたまま円を描く
-  python measure.py --hand left --phase hold --seconds 48  # 手順4(任意): 途中まで倒したままトリガーを引く
+  python measure.py --hand left --phase hold --seconds 48  # 手順4(任意): 倒したままトリガーを引く
 
 SteamVR が起動していてコントローラーが接続されている必要があります。
 記録は設定フォルダ(既定 %LOCALAPPDATA%/TriggerCrosstalkFix)の samples.csv に書かれます (hand,phase,time,trigger,x,y)。
@@ -27,7 +27,7 @@ PHASES = {
     "pull": "スティックを離したまま、トリガーを最後までゆっくり引いて戻す動きを繰り返す。引き切ったら強弱をつけて握り込む",
     "circle0": "トリガーを離したまま、スティックを端まで倒してゆっくり円を描く",
     "circle1": "トリガーを最後まで引いたまま、スティックを端まで倒してゆっくり円を描く",
-    "hold": ("(任意)スティックを途中まで(半分くらい)倒して止めたまま、トリガーをゆっくり引いて戻す。"
+    "hold": ("(任意)スティックを倒して止めたまま(半分くらいでも、端まででもよい)、トリガーをゆっくり引き切って握り込み、戻す。"
              "戻したら少し止めてから、向きを変えて8方向くらい繰り返す。輪ゴムなどで止められると精度が上がる"),
 }
 

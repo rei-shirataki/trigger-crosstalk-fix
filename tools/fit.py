@@ -31,6 +31,11 @@ SAT_MARGIN_LO = 0.005
 SAT_MARGIN_HI = 0.01
 SAT_BLEND = 0.25   # compensate.hpp の kSatBlend
 RIM_START = 0.5    # compensate.hpp の kRimStart
+# 張り付いた瞬間の位置を覚えて引く方式(compensate.hpp の SatState と同じ値)
+SAT_EXIT = 0.98       # kSatExit
+SQUEEZE_SPAN = 1.5    # kSqueezeSpan
+SQUEEZE_RIM_EDGE = 0.9   # kSqueezeRimEdge
+SQUEEZE_RIM_FULL = 0.97  # kSqueezeRimFull
 REACH_BINS = 36
 # これ以上は端で頭打ちしたサンプル。SteamVR に届く値は半径1で頭打ちし、実機の記録では 1.000 ちょうどに並ぶ
 CLIP_R = 0.99
@@ -38,13 +43,18 @@ CLIP_AXIS = 0.98
 TILT_SECTORS = 16
 # 「位置依存は小さい」と言うのに要る、両側で比べられた方向の数(全体の半分)
 TILT_MIN_BOTH = TILT_SECTORS // 2
-# 手順4 hold(途中まで倒して止めたまま、トリガーを引いて戻す)
+# 手順4 hold(倒して止めたまま、トリガーを引いて戻す。端まで倒してもよい)
 HOLD_REST = 0.03     # これ未満はトリガーを離している
 HOLD_ANCHOR = 10     # 往復の前後で、本当の位置を決めるのに使うサンプル数
 HOLD_MOVE = 0.03     # 往復の前後で位置がこれ以上違えば、トリガーにつられて動いたとみなして捨てる
+# 端(ガードに押し当てた位置)では、親指が縁に沿って少し滑りやすい。端では位置の誤差が伸ばされない(R がほぼ 1)ので緩める
+HOLD_MOVE_RIM = 0.06
 # これより中心に近いと、追加のずれを端の量に伸ばすとき(1/R 倍)に、本当の位置の誤差(HOLD_MOVE の半分まで)も伸びる
 HOLD_R_MIN = 0.4
-HOLD_R_MAX = 0.9     # これより外は、ずれで頭打ちする
+# 端まで倒した往復も使う。端では、ずれで外へ押し出された分は頭打ちして見えないが、
+# ドライバーに届くのもその頭打ちした値なので、端の位置で引くべき量はまさにそれになる。
+# 補正前の値は 1 を少し超えることがあるので、少し余裕を持たせる
+HOLD_R_MAX = 1.05
 RING_DIRS = 8        # table.txt に書く方向の数
 HOLD_SAME_DIR = 15   # この角度(度)以内の往復は同じ向きとしてまとめる
 # 追加のずれがこれ未満なら ring 行を書かない。位置依存が無ければ、古いドライバーでも読めるテーブルのままにする
@@ -121,12 +131,55 @@ def stretch_rim(reach, x, y):
 
 
 def correct_sat(z, x, y, ring=None):
-    """張り付き中の補正後の値(compensate.hpp の correct_xy と同じ。[-1,1] への丸めも含む)"""
+    """張り付き中の補正後の値。状態を持たない方式(compensate.hpp の correct_xy に状態を渡さないとき、
+    つまり張り付いた瞬間の位置を覚えない古いドライバーと同じ。[-1,1] への丸めも含む)"""
     sx, sy = sat_offset(z, x, y)
     cx, cy = x - sx, y - sy
     ex, ey = ring_offset(ring, 1.0, cx, cy)
     cx, cy = stretch_rim(z.get("reach"), cx - ex, cy - ey)
     return np.clip(cx, -1, 1), np.clip(cy, -1, 1)
+
+
+def squeeze_dir(z, x, y):
+    """握り込みでずれる向きと、その向きに引ける最大量を1つのベクトルで返す(compensate.hpp の squeeze_dir と同じ)"""
+    span = max(z["hi"] - z["lo"], 0.0) * SQUEEZE_SPAN
+    vx, vy = z["dx"] * span, z["dy"] * span
+    r = math.hypot(x, y)
+    if r > SQUEEZE_RIM_EDGE:
+        ux, uy = x / r, y / r
+        out = vx * ux + vy * uy
+        if out > 0:
+            k = min(1.0, (r - SQUEEZE_RIM_EDGE) / (SQUEEZE_RIM_FULL - SQUEEZE_RIM_EDGE))
+            vx, vy = vx - k * out * ux, vy - k * out * uy
+    return vx, vy
+
+
+class SatState:
+    """張り付いた瞬間の位置を覚えて、握り込みの分を引く(compensate.hpp の SatState / correct_xy と同じ)。
+    1サンプルずつ step に渡す。戻り値は補正後の (x, y)"""
+
+    def __init__(self, table):
+        self.ox, self.oy, self.zone, self.ring = table
+        self.active, self.ax, self.ay = False, 0.0, 0.0
+
+    def step(self, t, x, y):
+        z = self.zone
+        if z:
+            if t >= SAT and not self.active:
+                self.active, self.ax, self.ay = True, x, y
+            elif t < SAT_EXIT:
+                self.active = False
+            if self.active:
+                vx, vy = squeeze_dir(z, x, y)
+                n = math.hypot(vx, vy)
+                if n > 1e-6:
+                    p = ((x - self.ax) * vx + (y - self.ay) * vy) / n
+                    s = min(max(p, 0.0), n)
+                    x, y = x - s * vx / n, y - s * vy / n
+        c = np.linspace(0.0, 1.0, len(self.ox))
+        sx, sy = float(np.interp(t, c, self.ox)), float(np.interp(t, c, self.oy))
+        ex, ey = ring_offset(self.ring, t, x - sx, y - sy)
+        return float(np.clip(x - sx - ex, -1, 1)), float(np.clip(y - sy - ey, -1, 1))
 
 
 def sat_reach(z, bx, by, rim_points=1440, levels=9, ring=None):
@@ -358,7 +411,8 @@ def tilt_check(c0, c1, base, ox, oy, sectors=TILT_SECTORS, zone=None, ring=None)
 def segment_hold(a):
     """hold の記録 a (N,3) を、トリガーの1往復ごとの区間に分ける。
     区間の直前・直後のトリガーを離していたときの位置が、その区間の本当の位置。
-    戻り値: (使える区間のリスト [{"p": (x,y), "s": (M,3)}], 捨てた区間の数)"""
+    戻り値: (使える区間のリスト [{"p": (x,y), "s": (M,3), "rim": bool}], 捨てた区間の数)。
+    "s" は張り付く手前のサンプル。張り付き(握り込み)中は、ドライバーが張り付いた瞬間からの動きで引くので使わない"""
     trig = a[:, 0]
     rest = trig < HOLD_REST
     segs, dropped = [], 0
@@ -387,16 +441,21 @@ def segment_hold(a):
         pa = np.median(after[:, 1:3], axis=0)
         p = (pb + pa) / 2
         r = float(np.hypot(*p))
+        # 端に押し当てていたか。端では、ずれで外へ押し出された分が頭打ちした値が、そのまま届く値になる
+        rim = bool(is_clipped(np.array([[0.0, p[0], p[1]]]))[0])
         # トリガーにつられてスティックが動いた区間と、倒し具合が範囲外の区間は捨てる
-        if np.hypot(*(pb - pa)) > HOLD_MOVE or not (HOLD_R_MIN <= r <= HOLD_R_MAX):
+        if np.hypot(*(pb - pa)) > (HOLD_MOVE_RIM if rim else HOLD_MOVE) or not (HOLD_R_MIN <= r <= HOLD_R_MAX):
             dropped += 1
             continue
-        # 張り付き(握り込み)中と、ずれで端に頭打ちしたサンプルは使わない。頭打ちした分はずれが小さく見えるため
-        use = run[(run[:, 0] < SAT) & ~is_clipped(run)]
-        if len(use) < len(run) // 2:
+        # 途中まで倒した往復では、ずれで端に頭打ちしたサンプルは使わない。頭打ちした分はずれが小さく見え、
+        # それを内側へ比例で伸ばすと引き足りなくなるため。端の往復では頭打ちした値がそのまま届くので使う
+        ok = np.ones(len(run), dtype=bool) if rim else ~is_clipped(run)
+        unsat = run[:, 0] < SAT
+        use = run[unsat & ok]
+        if len(use) < unsat.sum() // 2:
             dropped += 1  # 半分以上が頭打ち。この向きは倒しすぎ
             continue
-        segs.append({"p": (float(p[0]), float(p[1])), "s": use})
+        segs.append({"p": (float(p[0]), float(p[1])), "s": use, "rim": rim})
     return segs, dropped
 
 
@@ -690,7 +749,7 @@ def main():
                       f" (比べられた {tilt[1]} 方向、うち両側 {tilt[3]}) → {tilt_verdict(*tilt)}")
         hd = d["hold"]
         if hd:
-            print(f"  手順4(途中まで倒してトリガー): 使えた往復 {hd['segments']}、捨てた往復 {hd['dropped']}。{hd['note']}")
+            print(f"  手順4(倒したままトリガー): 使えた往復 {hd['segments']}、捨てた往復 {hd['dropped']}。{hd['note']}")
             if hd["ring"]:
                 state = "テーブルに書きます" if d["ring"] else f"{RING_MIN} 未満なので書きません"
                 print(f"  位置依存の追加のずれ: 最大 {hd['ring']['max']:.4f}(半径 {hd['ring']['r']:.2f})→ {state}")

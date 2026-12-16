@@ -64,7 +64,7 @@ sub("""  btnReset.addEventListener('click', () => {
     if (LIVE) { liveReset(); return; }
     profiles[currentHand].stepsDone = [false, false, false];""")
 
-# 5a. 手順4(任意): 途中まで倒したままトリガーを引く。デザインの手順ボタンと同じ部品を1つ足す
+# 5a. 手順4(任意): 倒したままトリガーを引く。デザインの手順ボタンと同じ部品を1つ足す
 sub("""            <span class="step-text">トリガーを引いたままスティックで円を描く</span>
             <span class="step-state">選択中</span>
           </button>
@@ -74,7 +74,7 @@ sub("""            <span class="step-text">トリガーを引いたままステ�
 
           <button type="button" class="step-item" data-step="3">
             <span class="step-num">4</span>
-            <span class="step-text">(任意)スティックを途中まで倒して止めたまま、トリガーを引いて戻す。向きを変えて8方向くらい</span>
+            <span class="step-text">(任意)スティックを倒して止めたまま、トリガーを引き切って握り込み、戻す。向きを変えて8方向くらい</span>
             <span class="step-state">未測定</span>
           </button>
 """)

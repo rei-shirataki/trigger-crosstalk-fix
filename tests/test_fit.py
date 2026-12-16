@@ -159,6 +159,46 @@ segs, dropped = fit.segment_hold(hold_rec(EIGHT, flat_drift, radius=0.8))
 ring, note = fit.fit_ring(segs, ox, oy)
 check(ring is not None and ring["max"] < fit.RING_MIN,
       f"倒した向きで頭打ちしても、位置依存が無ければ見つけない (最大 {ring and ring['max']:.4f}、{note}、捨てた往復 {dropped})")
+
+
+def clip_rec(rec):
+    """SteamVR / コントローラーと同じく、半径1で頭打ちさせる"""
+    rec = rec.copy()
+    r = np.hypot(rec[:, 1], rec[:, 2])
+    k = np.where(r > 1, 1 / np.maximum(r, 1e-9), 1.0)
+    rec[:, 1] *= k
+    rec[:, 2] *= k
+    return rec
+
+
+# 端まで倒した往復(動画の記録と同じやり方)。以前は倒し具合 0.9 超えで全部捨て、「使える往復がありません」になっていた
+rim = clip_rec(hold_rec(EIGHT, lin_drift, radius=1.0))
+segs, dropped = fit.segment_hold(rim)
+check(len(segs) == 8 and dropped == 0 and all(sg["rim"] for sg in segs),
+      f"端まで倒した往復も使う ({len(segs)} 使えた / {dropped} 捨てた)")
+ring, note = fit.fit_ring(segs, ox, oy)
+before, after = fit.ring_residual(segs, ox, oy, ring)
+check(ring is not None and after < before * 0.3,
+      f"端の往復から、端の位置で引く量(頭打ちした値)を作れる: 端での残り {before:.4f} → {after:.4f} ({note})")
+
+
+def slid_rec(step):
+    """左端に押し当てて1往復し、トリガーを戻す途中で親指が縁に沿って step だけ滑った"""
+    rows = []
+    for i in range(30 + 200 + 30):
+        u = (i - 30) / 199
+        tr = 0.0 if i < 30 or i >= 230 else 0.5 - 0.5 * math.cos(2 * math.pi * u)
+        a = math.pi + (step if i >= 215 else 0.0)
+        px, py = math.cos(a), math.sin(a)
+        rows.append((tr, px, py - 0.2 * tr))
+    return clip_rec(np.array(rows))
+
+
+segs, dropped = fit.segment_hold(slid_rec(0.04))
+check(len(segs) == 1, "端では縁に沿って少し滑っても(0.04)使う")
+segs, dropped = fit.segment_hold(slid_rec(0.08))
+check(len(segs) == 0 and dropped == 1, "端でも大きく動いた往復(0.08)は捨てる")
+
 ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 90], lin_drift))[0], ox, oy)
 check(ring is None and "2 つ" in note, f"向きが3つ未満なら作らない: {note}")
 ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 30, 60, 90], lin_drift))[0], ox, oy)
@@ -303,6 +343,24 @@ check(len(segs) == 2 and dropped == 0 and all(abs(sg["p"][0] - 0.5) < 1e-6 and a
       f"離していた区間が短くても、その区間だけから本当の位置を取る ({len(segs)} 使えた / {dropped} 捨てた)")
 segs, dropped = fit.segment_hold(quick_release_rec(fit.HOLD_ANCHOR // 2 - 1))
 check(len(segs) == 0 and dropped == 2, "離していた区間が短すぎる往復は捨てる")
+
+# 張り付いた瞬間の位置を覚える方式(fit.SatState)。test_compensate.cpp の SatState と同じ値になるか
+zone = {"dx": 0.6, "dy": 0.8, "c": 0.0, "lo": 0.02, "hi": 0.10, "qo": 0.01, "mid": 0.06}
+st = fit.SatState(([0.0, 0.3], [0.0, 0.3], zone, None))
+bx, by = 0.5, -0.2
+out = st.step(1.0, bx, by)
+check(np.allclose(out, (bx - 0.3, by - 0.3)), f"SatState: 倒したまま張り付いた瞬間は跳ばない {out}")
+out = st.step(1.0, bx + 0.6 * 0.1, by + 0.8 * 0.1)
+check(np.allclose(out, (bx - 0.3, by - 0.3)), f"SatState: 握り込みで動いた分は消える {out}")
+out = st.step(1.0, bx + 0.6 * 0.2, by + 0.8 * 0.2)
+check(np.allclose(out, (bx - 0.3 + 0.6 * 0.08, by - 0.3 + 0.8 * 0.08)), f"SatState: 引くのは幅 × SQUEEZE_SPAN まで {out}")
+st.step(0.5, bx, by)
+check(not st.active, "SatState: トリガーを戻すと覚えた位置を捨てる")
+ez = {"dx": -0.6, "dy": -0.8, "c": 0.0, "lo": 0.0, "hi": 0.2, "qo": 0.0, "mid": 0.1}
+st = fit.SatState(([0.0, 0.0], [0.0, 0.0], ez, None))
+st.step(1.0, -1.0, 0.0)
+out = st.step(1.0, -0.98, -0.2)
+check(abs(out[0] + 1) < 0.01 and abs(out[1]) < 0.01, f"SatState: 端では縁に沿う向きで引く {out}")
 
 # 円の記録: 録画の合格条件と解析の条件が同じ
 c0 = circle(0.0, 0.9, none)

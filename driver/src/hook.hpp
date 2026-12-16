@@ -257,6 +257,7 @@ class Hook {
   struct Stick {
     std::string name;  // "/input/joystick" など(/x, /y を除いた部分)
     Axis ax[2];        // x, y
+    tcf::SatState sat;  // 張り付いた瞬間の位置(握り込みの分を、そこからの動きで引く)
   };
   // 補正は x, y, トリガーの3つの最新の生の値から決まるが、SteamVR には1つずつ届く。
   // 届いた値だけで補正すると、同じフレームで後から届く値が古いまま使われる(Oculus は x, y, トリガーの順で送るので、
@@ -519,7 +520,11 @@ class Hook {
       Stick& st = d.sticks[si];
       if (!st.ax[0].got && !st.ax[1].got) continue;
       float c[2] = {st.ax[0].raw, st.ax[1].raw};
-      if (correct) tcf::correct_xy(*t, d.trigger, st.ax[0].raw, st.ax[1].raw, &c[0], &c[1]);
+      if (correct) {
+        tcf::correct_xy(*t, d.trigger, st.ax[0].raw, st.ax[1].raw, &c[0], &c[1], &st.sat);
+      } else {
+        st.sat.active = false;  // 補正をオフにしている間に覚えた位置は使わない(オンに戻したとき古い位置で引かない)
+      }
       for (int k = 0; k < 2; ++k) {
         Axis& a = st.ax[k];
         if (!a.got || a.h == vr::k_ulInvalidInputComponentHandle) continue;

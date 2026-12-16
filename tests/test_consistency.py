@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Python と C++ に二重に書かれている値が揃っているかのテスト。
 
-- fit.py の SAT / SAT_BLEND / RIM_START と compensate.hpp の kSatTrigger / kSatBlend / kRimStart
+- fit.py の SAT / SAT_BLEND / RIM_START / SAT_EXIT / SQUEEZE_* と compensate.hpp の kSatTrigger / kSatBlend / kRimStart /
+  kSatExit / kSqueeze*
   (ずれると、適用時に見せる補正後の値とドライバーが実際にかける補正が食い違う)
 - tcf_common.py の RAW_* と hook.hpp の RawShared の名前・識別子・並び
   (ずれると、設定画面が補正前の値を読めないか、別の値として読む)
@@ -35,7 +36,9 @@ def cpp_number(src, name):
 
 
 comp = (ROOT / "core" / "compensate.hpp").read_text(encoding="utf-8")
-for py_name, cpp_name in (("SAT", "kSatTrigger"), ("SAT_BLEND", "kSatBlend"), ("RIM_START", "kRimStart")):
+for py_name, cpp_name in (("SAT", "kSatTrigger"), ("SAT_BLEND", "kSatBlend"), ("RIM_START", "kRimStart"),
+                          ("SAT_EXIT", "kSatExit"), ("SQUEEZE_SPAN", "kSqueezeSpan"),
+                          ("SQUEEZE_RIM_EDGE", "kSqueezeRimEdge"), ("SQUEEZE_RIM_FULL", "kSqueezeRimFull")):
     cv = cpp_number(comp, cpp_name)
     check(cv is not None and abs(getattr(fit, py_name) - cv) < 1e-9,
           f"fit.{py_name}={getattr(fit, py_name)} と compensate.hpp の {cpp_name}={cv} が同じ")
