@@ -503,8 +503,8 @@ def api_post(path, body):
                 return {"error": str(e)}, 400
         res = {"before_max": d["before_max"], "after_max": d["after_max"], "samples": d["samples"], "tilt": None}
         if tilt:
-            res["tilt"] = {"dev": tilt[0], "ok": fit.tilt_ok(tilt[0], tilt[2]),
-                           "verdict": fit.tilt_verdict(tilt[0], tilt[2])}
+            res["tilt"] = {"dev": tilt[0], "sectors": tilt[1], "ok": fit.tilt_ok(tilt[0], tilt[2]),
+                           "verdict": fit.tilt_verdict(*tilt)}
         return res
     if path == "/api/driver/register":
         return register_driver()

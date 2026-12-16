@@ -39,6 +39,7 @@ jobs:
         run: |
           python tests/test_common.py
           python tests/test_consistency.py
+          python tests/test_fit.py
           TDC_TEST_COMPENSATE="$RUNNER_TEMP/test_compensate" python tests/e2e_mock.py
 
   # 配布物を作るのはタグと手動実行のときだけ。main へのプッシュや PR のたびに exe を作る必要はない
