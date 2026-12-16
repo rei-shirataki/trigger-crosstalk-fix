@@ -15,6 +15,7 @@ SteamVR が起動していてコントローラーが接続されている必要
 (SteamVR から読める値は、補正が効いていると補正後の値になるため)。
 """
 import argparse
+import math
 import os
 import sys
 import time
@@ -29,6 +30,9 @@ PHASES = {
     "hold": ("(任意)スティックを途中まで(半分くらい)倒して止めたまま、トリガーをゆっくり引いて戻す。"
              "戻したら少し止めてから、向きを変えて8方向くらい繰り返す。輪ゴムなどで止められると精度が上がる"),
 }
+
+
+AXIS_COUNT = 5  # OpenVR の k_unControllerStateAxisCount
 
 
 def open_vr():
@@ -126,10 +130,10 @@ def record_rows(vrs, idx, args, shm, use_raw):
         time.sleep(1)
     print("開始")
     rows = []
-    t0 = time.time()
+    t0 = time.monotonic()  # 時計合わせで戻ったり跳んだりしないように
     next_print = 0.0
     while True:
-        now = time.time() - t0
+        now = time.monotonic() - t0
         if now >= args.seconds:
             break
         r = read_raw_or_vr(vrs, idx, args, shm, use_raw)
@@ -155,6 +159,14 @@ def main():
     ap.add_argument("--stick-axis", type=int, default=0, help="スティックの軸番号 (既定 0)")
     ap.add_argument("--trigger-axis", type=int, default=1, help="トリガーの軸番号 (既定 1)")
     args = ap.parse_args()
+    # SteamVR に繋いだり補正を戻したりする前に確かめる。--seconds nan だと記録が終わらない
+    if not (math.isfinite(args.seconds) and 1.0 <= args.seconds <= 600.0):
+        ap.error("--seconds は 1〜600")
+    for name in ("stick_axis", "trigger_axis"):
+        if not 0 <= getattr(args, name) < AXIS_COUNT:
+            ap.error(f"--{name.replace('_', '-')} は 0〜{AXIS_COUNT - 1}")
+    if not args.probe and (not args.hand or not args.phase):
+        ap.error("--hand と --phase が必要です")
     if args.out is None:
         args.out = str(config_dir() / "samples.csv")
 
@@ -165,8 +177,6 @@ def main():
         if args.probe:
             probe(openvr, vrs)
         else:
-            if not args.hand or not args.phase:
-                ap.error("--hand と --phase が必要です")
             record(openvr, vrs, args)
     finally:
         openvr.shutdown()

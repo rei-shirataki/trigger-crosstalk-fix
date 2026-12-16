@@ -478,16 +478,17 @@ class Recorder:
             if not use_raw:
                 paused = pause_enabled(CFG)  # ドライバーが読み直すまでの約1秒は、下のカウントダウンで待つ
             guide = PHASES[self.phase][0]
-            t0 = time.time()
-            while time.time() - t0 < COUNTDOWN and not self._stop:
-                self.message = f"あと{COUNTDOWN - (time.time() - t0):.0f}秒で開始: {guide}"
+            # 経過時間は monotonic で測る。time.time() は時計合わせで戻ったり跳んだりする
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < COUNTDOWN and not self._stop:
+                self.message = f"あと{COUNTDOWN - (time.monotonic() - t0):.0f}秒で開始: {guide}"
                 time.sleep(0.05)
             self.counting_done = True
             self.state = "recording"
             rows = []
-            t0 = time.time()
+            t0 = time.monotonic()
             while not self._stop:
-                now = time.time() - t0
+                now = time.monotonic() - t0
                 if now >= self.seconds:
                     break
                 s = self.reader.get(self.hand)
@@ -536,19 +537,15 @@ class Recorder:
         if len(rows) < 100:
             return "サンプルが少なすぎます。コントローラーが接続されているか確認してください"
         trig = [r[1] for r in rows]
-        r_max = max(math.hypot(r[2], r[3]) for r in rows)
-        # 開始直後と終了間際は人の操作が追いつかないので、全サンプルではなく大半で判定する
-        frac = lambda pred: sum(1 for t in trig if pred(t)) / len(trig)
         if self.phase == "pull" and max(trig) < 0.8:
             return "トリガーを最後まで引けていません。もう一度記録してください"
         if self.phase == "pull" and self.stick_touched(rows):
             return "記録中にスティックが動いています。スティックから指を離して、もう一度記録してください"
-        if self.phase == "circle1" and frac(lambda t: t >= 0.8) < 0.7:
-            return "トリガーを引き続けられていません。もう一度記録してください"
-        if self.phase == "circle0" and frac(lambda t: t < 0.1) < 0.7:
-            return "トリガーを離したままにできていません。もう一度記録してください"
-        if self.phase in ("circle0", "circle1") and r_max < 0.6:
-            return "スティックを端まで倒せていません。もう一度記録してください"
+        if self.phase in ("circle0", "circle1"):
+            # 合格の条件は解析(fit.tilt_check)と同じ。違うと、合格したのに位置依存を確認できない記録ができる
+            why = fit.circle_problem(self.phase, np.array([(tr, x, y) for _, tr, x, y in rows]))
+            if why:
+                return f"{why}。もう一度記録してください"
         if self.phase == "hold":
             segs, dropped = fit.segment_hold(np.array([(tr, x, y) for _, tr, x, y in rows]))
             # 向きの散らばりだけを見たいので、テーブルは 0 で試す
@@ -585,8 +582,14 @@ class State:
 
 
 def status():
-    data = fit.load(str(CSV_PATH))
-    out = {"enabled": get_enabled(), "vr_ok": STATE.reader.vr_ok, "message": STATE.reader.message,
+    msg = STATE.reader.message
+    try:
+        data = fit.load(str(CSV_PATH))
+    except ValueError as e:
+        # 壊れた記録で画面全体を止めない。測定し直すかリセットすれば直る
+        data = {}
+        msg = msg or f"記録 (samples.csv) が壊れています。リセットして測定し直してください: {e}"
+    out = {"enabled": get_enabled(), "vr_ok": STATE.reader.vr_ok, "message": msg,
            "driver": driver_status(), "hands": {}}
     for h in HANDS:
         steps = [(h, p) in data for p in STEP_ORDER]

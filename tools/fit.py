@@ -9,6 +9,9 @@ phase=pull(スティックを離してトリガーを動かす)から、トリ�
 トリガーが 1.0 に張り付いたあとの握り込み(軋み)の分は、テーブルとは別に、
 ずれの線に沿ったデッドゾーン(sat 行)として作る。
 phase=circle0/circle1 があれば、円を描いたときのずれが位置に依存していないかも確認する。
+
+終了コード: 0 = 全部の手を書いた、2 = 一部の手だけ書いた(失敗した手は前のテーブルのまま)、
+1 = 1つも作れなかった(table.txt は変えない)。
 """
 import argparse
 import csv
@@ -46,6 +49,16 @@ RING_DIRS = 8        # table.txt に書く方向の数
 HOLD_SAME_DIR = 15   # この角度(度)以内の往復は同じ向きとしてまとめる
 # 追加のずれがこれ未満なら ring 行を書かない。位置依存が無ければ、古いドライバーでも読めるテーブルのままにする
 RING_MIN = 0.01
+# 円の記録 (circle0 / circle1) で使うサンプルのトリガーの条件と、要る点の数。
+# 設定画面の録画の合格条件(ui_server.py)も同じ値を使う。違うと、録画は合格したのに確認できない記録ができる
+CIRCLE0_MAX_TRIGGER = 0.1   # circle0 はこれ未満
+CIRCLE1_MIN_TRIGGER = 0.9   # circle1 はこれ以上
+CIRCLE_MIN_POINTS = 50
+BINS_MIN, BINS_MAX = 2, 1024  # compensate.hpp の parse_tables と同じ
+# samples.csv の値として受け付ける範囲。壊れた記録を見つけるためのもので、厳しくはしない
+# (ドライバーが受け取る補正前の値は、SteamVR が半径1で頭打ちさせる前の値なので、1 を少し超えることがある)
+CSV_TRIGGER_RANGE = (-0.1, 1.1)
+CSV_STICK_MAX = 2.0
 
 
 def fit_sat(x, y, bx, by):
@@ -152,18 +165,39 @@ def sat_reach(z, bx, by, rim_points=1440, levels=9, ring=None):
 
 
 def load(path):
+    """samples.csv を読む。数でない値・NaN / Inf・範囲外の値があれば、行番号付きの ValueError。
+    そのまま通すと、中央値やテーブルに NaN が入り、ドライバーが読めないテーブルを書いてしまう"""
     data = {}
     if not os.path.exists(path):
         return data
     with open(path, newline="") as f:
-        for r in csv.DictReader(f):
-            key = (r["hand"], r["phase"])
-            data.setdefault(key, []).append((float(r["trigger"]), float(r["x"]), float(r["y"])))
+        rd = csv.DictReader(f)
+        missing = {"hand", "phase", "time", "trigger", "x", "y"} - set(rd.fieldnames or [])
+        if missing:
+            raise ValueError(f"{path}: 見出しに {', '.join(sorted(missing))} がありません")
+        for r in rd:
+            where = f"{path} の {rd.line_num} 行目"
+            try:
+                tm, t, x, y = (float(r[k]) for k in ("time", "trigger", "x", "y"))
+            except (TypeError, ValueError):
+                raise ValueError(f"{where}: 数でない値があります") from None
+            if not all(math.isfinite(v) for v in (tm, t, x, y)):
+                raise ValueError(f"{where}: NaN / Inf があります")
+            if not (CSV_TRIGGER_RANGE[0] <= t <= CSV_TRIGGER_RANGE[1] and abs(x) <= CSV_STICK_MAX
+                    and abs(y) <= CSV_STICK_MAX):
+                raise ValueError(f"{where}: 値が範囲外です (trigger={t}, x={x}, y={y})")
+            data.setdefault((r["hand"], r["phase"]), []).append((t, x, y))
     return {k: np.array(v) for k, v in data.items()}
+
+
+def check_bins(bins):
+    if not isinstance(bins, (int, np.integer)) or not BINS_MIN <= bins <= BINS_MAX:
+        raise ValueError(f"bins は {BINS_MIN}〜{BINS_MAX} の整数")
 
 
 def fit_hand(a, bins):
     """a: (N,3) = trigger,x,y。戻り値: off_x, off_y, 診断の辞書"""
+    check_bins(bins)
     trig, x, y = a[:, 0], a[:, 1], a[:, 2]
     rest = trig < 0.03
     if rest.sum() < 20:
@@ -228,6 +262,24 @@ def is_clipped(a):
     return (np.hypot(a[:, 1], a[:, 2]) >= CLIP_R) | (np.abs(a[:, 1]) >= CLIP_AXIS) | (np.abs(a[:, 2]) >= CLIP_AXIS)
 
 
+def circle_problem(phase, a):
+    """circle0 / circle1 の記録が位置依存の確認に使えるか。使えなければ理由、使えれば None。
+    a: (N,3) = trigger,x,y。設定画面の録画の合格条件にも使う(解析と同じ条件で判定する)"""
+    t = a[:, 0]
+    if phase == "circle0":
+        good = t < CIRCLE0_MAX_TRIGGER
+        what = "トリガーを離したままにできていません"
+    else:
+        good = t >= CIRCLE1_MIN_TRIGGER
+        what = "トリガーを最後まで引き続けられていません"
+    # 開始直後と終了間際は人の操作が追いつかないので、全サンプルではなく大半で判定する
+    if good.mean() < 0.7 or good.sum() < CIRCLE_MIN_POINTS:
+        return what
+    if np.hypot(a[good, 1], a[good, 2]).max() < 0.6:
+        return "スティックを端まで倒せていません"
+    return None
+
+
 def tilt_check(c0, c1, base, ox, oy, sectors=TILT_SECTORS, zone=None, ring=None):
     """円を描いたときの、トリガー0とトリガー全開の差が方向に依存するか。
 
@@ -280,9 +332,9 @@ def tilt_check(c0, c1, base, ox, oy, sectors=TILT_SECTORS, zone=None, ring=None)
         return mean, frac
 
     # 開始直後などトリガーが狙いの位置にない区間は使わない
-    c0 = c0[c0[:, 0] < 0.1]
-    c1 = c1[c1[:, 0] >= 0.9]
-    if len(c0) < 50 or len(c1) < 50:
+    c0 = c0[c0[:, 0] < CIRCLE0_MAX_TRIGGER]
+    c1 = c1[c1[:, 0] >= CIRCLE1_MIN_TRIGGER]
+    if len(c0) < CIRCLE_MIN_POINTS or len(c1) < CIRCLE_MIN_POINTS:
         return None
     # circle0 は頭打ちした点も残す。頭打ちしていること自体が「本当の端は 1 以上」という情報になる
     r0, clip0 = sector_stats(c0)
@@ -311,6 +363,7 @@ def segment_hold(a):
     rest = trig < HOLD_REST
     segs, dropped = [], 0
     i, n = 0, len(a)
+    prev_end = 0  # 1つ前の往復の終わり。本当の位置は、往復の間の離していた区間の中だけから取る
     while i < n:
         if rest[i]:
             i += 1
@@ -318,8 +371,13 @@ def segment_hold(a):
         j = i
         while j < n and not rest[j]:
             j += 1
-        before, after = a[max(0, i - HOLD_ANCHOR):i], a[j:j + HOLD_ANCHOR]
+        k = j  # 次の往復の始まり
+        while k < n and rest[k]:
+            k += 1
+        # 固定の幅で前後を取ると、離していた区間が短いときに前後の往復(押している最中)のサンプルが混ざる
+        before, after = a[max(prev_end, i - HOLD_ANCHOR):i], a[j:min(k, j + HOLD_ANCHOR)]
         run = a[i:j]
+        prev_end = j
         i = j
         # 録画の始めや終わりで切れた往復、トリガーを引ききっていない往復は使わない
         if len(before) < HOLD_ANCHOR // 2 or len(after) < HOLD_ANCHOR // 2 or run[:, 0].max() < 0.8:
@@ -374,6 +432,7 @@ def fit_ring(segs, ox, oy, dirs=RING_DIRS):
     if not segs:
         return None, "使える往復がありません"
     bins = len(ox)
+    check_bins(bins)
     centers = np.linspace(0.0, 1.0, bins)
     half = 1.5 / (bins - 1)
     R = float(np.median([math.hypot(*s["p"]) for s in segs]))
@@ -512,7 +571,20 @@ def read_existing(path):
     return blocks
 
 
+def check_finite_block(ox, oy, zone=None, ring=None):
+    """書く値がすべて有限か。NaN を書くと、ドライバーはテーブル全体を読めない"""
+    vals = [np.asarray(ox, dtype=float), np.asarray(oy, dtype=float)]
+    if zone:
+        vals.append(np.array([zone[k] for k in ("dx", "dy", "c", "lo", "hi", "qo", "mid")], dtype=float))
+        vals.append(np.asarray(zone["reach"], dtype=float))
+    if ring:
+        vals += [np.array([ring["r"]], dtype=float), np.asarray(ring["x"], dtype=float), np.asarray(ring["y"], dtype=float)]
+    if not all(np.isfinite(v).all() for v in vals):
+        raise ValueError("テーブルに NaN / Inf が入りました。記録を確かめて、測定し直してください")
+
+
 def fmt_block(hand, ox, oy, zone=None, ring=None):
+    check_finite_block(ox, oy, zone, ring)
     n = len(ox)
     out = [f"hand {hand}", f"bins {n}",
            "off_x " + " ".join(f"{v:.5f}" for v in ox),
@@ -573,13 +645,18 @@ def main():
     ap.add_argument("--out", default=None, help="テーブルの書き先(既定: 設定フォルダの table.txt)")
     ap.add_argument("--bins", type=int, default=33)
     args = ap.parse_args()
+    if not BINS_MIN <= args.bins <= BINS_MAX:
+        ap.error(f"--bins は {BINS_MIN}〜{BINS_MAX}")
     if args.csv is None or args.out is None:
         cfg = config_dir()
         args.csv = args.csv or str(cfg / "samples.csv")
         args.out = args.out or str(cfg / "table.txt")
 
-    data = load(args.csv)
-    hands = sorted({h for h, _ in data})
+    try:
+        data = load(args.csv)
+    except ValueError as e:
+        sys.exit(f"記録を読めません: {e}")
+    hands = sorted({h for h, _ in data if h in ("left", "right")})
     if not hands:
         sys.exit("samples.csv が空か、見つかりません")
 
@@ -587,8 +664,9 @@ def main():
     for hand in hands:
         try:
             ox, oy, d, tilt = process_hand(data, hand, args.bins)
+            block = fmt_block(hand, ox, oy, d["sat"], d["ring"])
         except ValueError as e:
-            print(f"[{hand}] {e}")
+            print(f"[{hand}] 作れませんでした: {e}")
             continue
         print(f"[{hand}] {d['samples']} サンプル")
         print(f"  静止時の中心: x={d['baseline'][0]:+.4f} y={d['baseline'][1]:+.4f} (これは補正しません)")
@@ -617,14 +695,21 @@ def main():
                 state = "テーブルに書きます" if d["ring"] else f"{RING_MIN} 未満なので書きません"
                 print(f"  位置依存の追加のずれ: 最大 {hd['ring']['max']:.4f}(半径 {hd['ring']['r']:.2f})→ {state}")
                 print(f"  倒した位置での残り  テーブルだけ max={hd['before']:.4f} → 位置依存の分も引くと max={hd['after']:.4f}")
-        blocks[hand] = fmt_block(hand, ox, oy, d["sat"], d["ring"])
+        blocks[hand] = block
 
+    if not blocks:
+        # 見出しだけのテーブルで、前に作った有効なテーブルを消さない
+        sys.exit(f"どの手のテーブルも作れなかったので、{args.out} は変えません")
     # 読んでから置き換えるまでをロックする。フィットの最中に設定画面が保存した反対の手を消さないよう、既存の分は直前に読む
     with file_lock(args.out):
         merged = read_existing(args.out)
         merged.update(blocks)
         write_blocks(args.out, merged)
     print(f"{args.out} を書きました")
+    failed = [h for h in hands if h not in blocks]
+    if failed:
+        print(f"作れなかった手 ({', '.join(failed)}) は前のテーブルのままです")
+        sys.exit(2)
 
 
 if __name__ == "__main__":
