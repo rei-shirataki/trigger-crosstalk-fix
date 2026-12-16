@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""tools/ui_server.py の録画の状態管理と API の入力検証のテスト(サーバーは立てず、関数を直接呼ぶ)。
+"""tools/ui_server.py の録画の状態管理と API の入力検証のテスト。
 
 - 同時に録画を始めても1つしか始まらない
 - 検証中の中断は保存しない。保存に入ったあとの中断は保存を最後まで済ませる
-- 補正を戻すのに失敗しても、録画中のまま残らない"""
+- 補正を戻すのに失敗しても、録画中のまま残らない
+- POST の本文の長さ・JSON の型・enabled の値を確かめる(実際にサーバーを立てて送る)"""
+import http.client
+import json
 import os
+import socket
 import shutil
 import sys
 import tempfile
@@ -162,6 +166,69 @@ try:
     rec.run()
     check(not rec.recording and not rec.ok and "記録に失敗しました" in rec.message,
           f"保存に失敗したら理由を出して終わる: {rec.message}")
+
+    # 6. ローカル HTTP API の本文長と JSON の検証 (#24)
+    us.STATE.reader = FakeReader()
+    srv = us.make_server(0)
+    port = srv.server_port
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    host = f"127.0.0.1:{port}"
+
+    def raw_post(path, body, length=None, timeout=5):
+        """Content-Length を好きな値にして送る。(状態コード, JSON) か、応答が無ければ (None, None)"""
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            c.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
+            c.putheader("Host", host)
+            c.putheader("Content-Type", "application/json")
+            c.putheader("Content-Length", str(len(body) if length is None else length))
+            c.endheaders()
+            if body:
+                c.send(body)
+            r = c.getresponse()
+            return r.status, json.loads(r.read() or b"null")
+        except (socket.timeout, ConnectionError):
+            return None, None
+        finally:
+            c.close()
+
+    us.set_enabled(True)
+    code, r = raw_post("/api/enabled", b'{"enabled": false}', length=-1, timeout=3)
+    check(code == 400 and us.get_enabled(), f"負の Content-Length は 400 で、EOF まで読まない ({code})")
+    code, r = raw_post("/api/enabled", b"", length=us.MAX_BODY + 1)
+    check(code == 413, f"上限を超える Content-Length は 413 ({code})")
+    code, r = raw_post("/api/enabled", b"", length="abc")
+    check(code == 400, f"数でない Content-Length は 400 ({code})")
+    code, r = raw_post("/api/enabled", b"[1, 2]")
+    check(code == 400 and us.get_enabled(), f"配列の JSON は 400 ({code})")
+    code, r = raw_post("/api/enabled", b"{}")
+    check(code == 400 and us.get_enabled(), f"空の {{}} は 400 で、補正を止めない ({code})")
+    code, r = raw_post("/api/enabled", b'{"enabled": 0}')
+    check(code == 400 and us.get_enabled(), f"enabled が真偽値でなければ 400 ({code})")
+    code, r = raw_post("/api/enabled", b'{"enabled": false}')
+    check(code == 200 and r == {"enabled": False} and not us.get_enabled(), "enabled: false で補正を止められる")
+    code, r = raw_post("/api/enabled", b'{"enabled": true}')
+    check(code == 200 and us.get_enabled(), "enabled: true で補正を戻せる")
+    for bad in (b'{"hand": "left", "phase": "pull", "seconds": "abc"}',
+                b'{"hand": "left", "phase": "pull", "seconds": NaN}',
+                b'{"hand": "left", "phase": "pull", "seconds": true}',
+                b'{"hand": ["left"], "phase": "pull"}'):
+        code, r = raw_post("/api/record", bad)
+        check(code == 400, f"録画の不正な引数は 500 ではなく 400: {bad.decode()} ({code})")
+    # Content-Length より短い本文で止まったままにしない(期限で切る)
+    us.Handler.timeout = 1
+    c = socket.create_connection(("127.0.0.1", port), timeout=5)
+    c.sendall(f"POST /api/enabled HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n"
+              f"Content-Length: 100\r\n\r\n{{".encode())
+    t0 = time.monotonic()
+    try:
+        resp = c.recv(4096)
+    except socket.timeout:
+        resp = b""
+    c.close()
+    check(resp.startswith(b"HTTP/1.0 408") and time.monotonic() - t0 < 4,
+          f"本文が届かないときは期限で 408 を返す ({resp[:20]!r}, {time.monotonic() - t0:.1f} 秒)")
+    srv.shutdown()
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

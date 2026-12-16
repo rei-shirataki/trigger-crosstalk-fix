@@ -621,18 +621,33 @@ def api_get(path, q):
     return {"error": "not found"}, 404
 
 
+def _is_number(v):
+    # bool は int の仲間だが、秒数としては受け付けない
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def api_post(path, body):
+    if not isinstance(body, dict):
+        return {"error": "JSON のオブジェクトで送ってください"}, 400
     if path == "/api/enabled":
+        # 欠けている・真偽値でないときは変えない。bool(None) で False にすると、空の {} で補正が止まる
+        v = body.get("enabled")
+        if not isinstance(v, bool):
+            return {"error": "enabled は true / false で指定してください"}, 400
         cancel_resume(CFG)  # 録画中に切り替えられたら、録画の終わりに元へ戻さない
-        set_enabled(bool(body.get("enabled")))
+        set_enabled(v)
         return {"enabled": get_enabled()}
     if path == "/api/record":
         hand, phase = body.get("hand"), body.get("phase")
-        if hand not in HANDS or phase not in PHASES:
+        if not isinstance(hand, str) or not isinstance(phase, str) or hand not in HANDS or phase not in PHASES:
             return {"error": "hand / phase が不正です"}, 400
-        seconds = float(body.get("seconds") or PHASES[phase][1])
-        if not 2.0 <= seconds <= 120.0:
-            return {"error": "seconds は 2〜120"}, 400
+        seconds = body.get("seconds")
+        if seconds is None:
+            seconds = PHASES[phase][1]
+        # NaN は比べると必ず False なので、下の範囲の確認で弾かれる
+        if not _is_number(seconds) or not 2.0 <= float(seconds) <= 120.0:
+            return {"error": "seconds は 2〜120 の数"}, 400
+        seconds = float(seconds)
         with REC_LOCK:  # 確認から開始までを1つにする
             if STATE.recorder and STATE.recorder.recording:
                 return {"error": "すでに記録中です"}, 409
@@ -647,7 +662,7 @@ def api_post(path, body):
         return {"stopped": stopped}
     if path == "/api/apply":
         hand = body.get("hand")
-        if hand not in HANDS:
+        if not isinstance(hand, str) or hand not in HANDS:
             return {"error": "hand が不正です"}, 400
         with LOCK:
             try:
@@ -679,7 +694,7 @@ def api_post(path, body):
         return unregister_driver()
     if path == "/api/reset":
         hand = body.get("hand")
-        if hand not in HANDS:
+        if not isinstance(hand, str) or hand not in HANDS:
             return {"error": "hand が不正です"}, 400
         with LOCK:
             drop_hand_rows(CSV_PATH, hand)
@@ -690,8 +705,13 @@ def api_post(path, body):
 STATE = State()
 
 
+MAX_BODY = 65536  # POST の本文の上限。API が受け取るのは小さな JSON だけ
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "TriggerCrosstalkFix"
+    # ソケットの読み書きの期限(秒)。Content-Length より短い本文しか送られてこないとき、ワーカーを止めたままにしない
+    timeout = 10
 
     def log_message(self, *a):  # 毎回のアクセスログは出さない
         pass
@@ -745,7 +765,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(415, {"error": "application/json で送ってください"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+        except ValueError:
+            return self._send(400, {"error": "Content-Length が不正です"})
+        # 負の値を min() で丸めると read(-1) になり、上限を無視して EOF まで読んでしまう
+        if n < 0:
+            return self._send(400, {"error": "Content-Length が不正です"})
+        if n > MAX_BODY:
+            self.close_connection = True  # 本文を読まずに返すので、この接続は使い回さない
+            return self._send(413, {"error": f"本文が大きすぎます(上限 {MAX_BODY} バイト)"})
+        try:
+            raw = self.rfile.read(n)
+        except OSError:  # 期限切れ(socket.timeout は OSError の仲間)など
+            self.close_connection = True
+            return self._send(408, {"error": "本文を読み切れませんでした"})
+        if len(raw) < n:
+            self.close_connection = True
+            return self._send(400, {"error": "本文が Content-Length より短いです"})
+        try:
+            body = json.loads(raw or b"{}")
         except (ValueError, json.JSONDecodeError):
             return self._send(400, {"error": "JSON が不正です"})
         u = urlparse(self.path)
