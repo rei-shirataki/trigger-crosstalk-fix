@@ -1,6 +1,6 @@
 {
   "alwaysActivate": true,
-  "name": "triggerdriftcomp",
+  "name": "triggercrosstalkfix",
   "directory": "",
   "resourceOnly": false,
   "hmd_presence": []

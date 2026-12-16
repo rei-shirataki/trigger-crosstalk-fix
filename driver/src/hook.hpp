@@ -26,7 +26,7 @@
 #include <unistd.h>
 #endif
 
-namespace tdc_hook {
+namespace tcf_hook {
 
 // 外部への依存はここに集める(テストで差し替えられる)
 struct Env {
@@ -39,8 +39,9 @@ enum class Kind { Other, JoyX, JoyY, Trigger };
 // 設定画面に、ドライバーが受け取った生の値を渡す共有メモリ。
 // 画面は SteamVR から値を読むが、それはフックを通った補正後の値なので、補正前の値はここからしか分からない
 // (補正後の値からの逆算は、デッドゾーンや外周の引き伸ばしがあると成り立たない)。
-// 配置は tools/tdc_common.py の RAW_FMT と揃える
-constexpr const wchar_t* kRawShmName = L"TriggerDriftComp_Raw";
+// 配置は tools/tcf_common.py の RAW_FMT と揃える
+constexpr const wchar_t* kRawShmName = L"TriggerCrosstalkFix_Raw";
+// 旧名 TriggerDriftComp の頭文字のままにしている。値を変えても得るものがなく、UI 側との突き合わせを増やすだけなので
 constexpr uint32_t kRawMagic = 0x52434454;  // "TDCR"
 // 2 から seq を seqlock として使う。1 のときの画面(古い exe)は seq を見ないので、そのまま読める
 constexpr uint32_t kRawVersion = 3;  // 3: table.txt の ring 行を読める(配置は 2 と同じ)
@@ -100,7 +101,7 @@ class Hook {
     devs_.clear();
   }
 
-  void set_tables(const tdc::Tables& t) {
+  void set_tables(const tcf::Tables& t) {
     std::lock_guard<std::mutex> lk(mu_);
     tables_ = t;
   }
@@ -302,9 +303,9 @@ class Hook {
     Dev& d = devs_[comp.container];
     if (hand == 1 || hand == 2) d.hand = hand;
     publish_raw(hand, d);
-    const tdc::HandTable* t = hand == 1 ? &tables_.left : (hand == 2 ? &tables_.right : nullptr);
+    const tcf::HandTable* t = hand == 1 ? &tables_.left : (hand == 2 ? &tables_.right : nullptr);
     float cx = d.raw_x, cy = d.raw_y;
-    if (enabled_.load() && t && t->valid()) tdc::correct_xy(*t, d.trigger, d.raw_x, d.raw_y, &cx, &cy);
+    if (enabled_.load() && t && t->valid()) tcf::correct_xy(*t, d.trigger, d.raw_x, d.raw_y, &cx, &cy);
 
     if (comp.kind == Kind::JoyX) {
       r.value = cx;
@@ -333,10 +334,10 @@ class Hook {
   RawShared* shared_ = nullptr;
   void* shm_handle_ = nullptr;  // 共有メモリはプロセスが終わるまで開いたままにする
   std::atomic<bool> enabled_{true};
-  tdc::Tables tables_;
+  tcf::Tables tables_;
   std::unordered_map<vr::VRInputComponentHandle_t, Comp> comps_;
   std::unordered_map<uint64_t, Dev> devs_;
   uint64_t n_create_ = 0, n_update_ = 0, n_corrected_ = 0, n_resent_ = 0;
 };
 
-}  // namespace tdc_hook
+}  // namespace tcf_hook

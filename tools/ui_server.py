@@ -9,7 +9,7 @@
 ウィンドウを閉じると終了する。
 
 画面は ../ui/app.html。測定・フィット・適用は measure.py / fit.py と同じ処理を使う。
-設定フォルダ(既定 %LOCALAPPDATA%/TriggerDriftComp、環境変数 TDC_DIR で変更可)に
+設定フォルダ(既定 %LOCALAPPDATA%/TriggerCrosstalkFix、環境変数 TCF_DIR で変更可)に
 samples.csv, table.txt, enabled.txt を置く。ドライバーは table.txt と enabled.txt を約1秒ごとに読み直す。
 """
 import argparse
@@ -30,7 +30,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit  # noqa: E402
-from tdc_common import (HANDS, RAW_RING_VERSION, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
+from tcf_common import (HANDS, RAW_RING_VERSION, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
                         get_enabled as _get_enabled, pause_enabled, resume_enabled, save_phase_rows,
                         set_enabled as _set_enabled)
 
@@ -114,7 +114,7 @@ def lerp_table(arr, t):
 
 # ---------- SteamVR へのドライバー登録 ----------
 def openvr_paths_file():
-    p = os.environ.get("TDC_OPENVR_PATHS")  # テスト用の差し替え
+    p = os.environ.get("TCF_OPENVR_PATHS")  # テスト用の差し替え
     if p:
         return Path(p)
     base = os.environ.get("LOCALAPPDATA")
@@ -124,20 +124,20 @@ def openvr_paths_file():
 
 
 def find_driver_dir():
-    """配布フォルダの driver/triggerdriftcomp を探す。見つからなければ (None, 理由)"""
+    """配布フォルダの driver/triggercrosstalkfix を探す。見つからなければ (None, 理由)"""
     cands = []
-    env = os.environ.get("TDC_DRIVER_DIR")
+    env = os.environ.get("TCF_DRIVER_DIR")
     if env:
         cands.append(Path(env))
     if getattr(sys, "frozen", False):
-        cands.append(Path(sys.executable).resolve().parent / "driver" / "triggerdriftcomp")
-    cands += [ROOT / "driver" / "triggerdriftcomp", ROOT / "build" / "package" / "triggerdriftcomp"]
+        cands.append(Path(sys.executable).resolve().parent / "driver" / "triggercrosstalkfix")
+    cands += [ROOT / "driver" / "triggercrosstalkfix", ROOT / "build" / "package" / "triggercrosstalkfix"]
     for c in cands:
         if (c / "driver.vrdrivermanifest").exists():
-            if os.name == "nt" and not (c / "bin" / "win64" / "driver_triggerdriftcomp.dll").exists():
-                return None, "driver_triggerdriftcomp.dll がありません"
+            if os.name == "nt" and not (c / "bin" / "win64" / "driver_triggercrosstalkfix.dll").exists():
+                return None, "driver_triggercrosstalkfix.dll がありません"
             return c.resolve(), None
-    return None, "driver\\triggerdriftcomp が見つかりません"
+    return None, "driver\\triggercrosstalkfix が見つかりません"
 
 
 def _norm(p):
@@ -304,7 +304,7 @@ class MockReader(Reader):
         self.vr_ok = True
         self.recorder_getter = recorder_getter
         # e2e で古いドライバーを模擬する(既定は ring を読める版)
-        self.driver_version = int(os.environ.get("TDC_MOCK_DRIVER_VERSION", RAW_RING_VERSION))
+        self.driver_version = int(os.environ.get("TCF_MOCK_DRIVER_VERSION", RAW_RING_VERSION))
         self.t0 = time.time()
         self._cache = {}
         threading.Thread(target=self.loop, daemon=True).start()
@@ -576,7 +576,7 @@ STATE = State()
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "TriggerDriftComp"
+    server_version = "TriggerCrosstalkFix"
 
     def log_message(self, *a):  # 毎回のアクセスログは出さない
         pass
@@ -640,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": f"内部エラー: {e}"})
 
 
-WINDOW_TITLE = "TriggerDriftComp"
+WINDOW_TITLE = "TriggerCrosstalkFix"
 
 
 def open_window(url):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tools/tdc_common.py のテスト: 録画中の補正の一時停止と復帰、共有メモリの seqlock 読み取り。"""
+"""tools/tcf_common.py のテスト: 録画中の補正の一時停止と復帰、共有メモリの seqlock 読み取り。"""
 import os
 import shutil
 import struct
@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import tdc_common as tc  # noqa: E402
+import tcf_common as tc  # noqa: E402
 
 fails = 0
 
@@ -20,7 +20,7 @@ def check(cond, msg):
         fails += 1
 
 
-cfg = Path(tempfile.mkdtemp(prefix="tdc_common_"))
+cfg = Path(tempfile.mkdtemp(prefix="tcf_common_"))
 try:
     # 補正の一時停止と復帰
     check(tc.get_enabled(cfg), "enabled.txt が無ければオン")
@@ -43,7 +43,7 @@ try:
     # 共有メモリの読み取り(Windows のみ)。ドライバーの代わりに同じ名前の領域へ書く
     if os.name == "nt":
         import mmap
-        tc.RAW_SHM_NAME = "TriggerDriftComp_Raw_test_%d" % os.getpid()
+        tc.RAW_SHM_NAME = "TriggerCrosstalkFix_Raw_test_%d" % os.getpid()
         shm = tc.RawShm()
         writer = mmap.mmap(-1, struct.calcsize(tc.RAW_FMT), tagname=tc.RAW_SHM_NAME)
         now = shm.tick()

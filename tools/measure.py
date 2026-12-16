@@ -9,7 +9,7 @@
   python measure.py --hand left --phase hold --seconds 48  # 手順4(任意): 途中まで倒したままトリガーを引く
 
 SteamVR が起動していてコントローラーが接続されている必要があります。
-記録は設定フォルダ(既定 %LOCALAPPDATA%/TriggerDriftComp)の samples.csv に書かれます (hand,phase,time,trigger,x,y)。
+記録は設定フォルダ(既定 %LOCALAPPDATA%/TriggerCrosstalkFix)の samples.csv に書かれます (hand,phase,time,trigger,x,y)。
 同じ手・同じ手順の古い記録は置き換えます。--out で場所を変えられます。
 ドライバーから補正前の値が届いていればそれを記録し、届いていなければ記録中だけ補正をオフにします
 (SteamVR から読める値は、補正が効いていると補正後の値になるため)。
@@ -20,7 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tdc_common import RawShm, config_dir, pause_enabled, resume_enabled, save_phase_rows  # noqa: E402
+from tcf_common import RawShm, config_dir, pause_enabled, resume_enabled, save_phase_rows  # noqa: E402
 
 PHASES = {
     "pull": "スティックを離したまま、トリガーを最後までゆっくり引いて戻す動きを繰り返す。引き切ったら強弱をつけて握り込む",

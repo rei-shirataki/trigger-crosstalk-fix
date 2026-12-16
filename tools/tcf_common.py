@@ -13,10 +13,10 @@ CSV_HEADER = ["hand", "phase", "time", "trigger", "x", "y"]
 
 
 def config_dir():
-    d = os.environ.get("TDC_DIR")
+    d = os.environ.get("TCF_DIR")
     if not d:
         base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-        d = str(Path(base) / "TriggerDriftComp")
+        d = str(Path(base) / "TriggerCrosstalkFix")
     p = Path(d)
     p.mkdir(parents=True, exist_ok=True)
     return p
@@ -127,7 +127,7 @@ def cancel_resume(cfg=None):
 
 # ---------- ドライバーが受け取った生の値(共有メモリ) ----------
 # driver/src/hook.hpp の RawShared と同じ配置
-RAW_SHM_NAME = "TriggerDriftComp_Raw"
+RAW_SHM_NAME = "TriggerCrosstalkFix_Raw"
 RAW_HEAD_FMT = "<II"
 RAW_HAND_FMT = "<fffIQ"
 RAW_FMT = RAW_HEAD_FMT + RAW_HAND_FMT[1:] * 2

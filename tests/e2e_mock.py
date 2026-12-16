@@ -50,18 +50,18 @@ def record(hand, phase, seconds):
             return s
 
 
-tmp = tempfile.mkdtemp(prefix="tdc_e2e_")
-drv = Path(tmp) / "pkg" / "triggerdriftcomp"
+tmp = tempfile.mkdtemp(prefix="tcf_e2e_")
+drv = Path(tmp) / "pkg" / "triggercrosstalkfix"
 drv.mkdir(parents=True)
 (drv / "driver.vrdrivermanifest").write_text("{}")
 # Windows では DLL まであるかも確かめるので、中身の無いものを置く
 (drv / "bin" / "win64").mkdir(parents=True)
-(drv / "bin" / "win64" / "driver_triggerdriftcomp.dll").write_bytes(b"")
+(drv / "bin" / "win64" / "driver_triggercrosstalkfix.dll").write_bytes(b"")
 # 前回、録画中に落ちて補正が止まったままになっている状態から始める
 (Path(tmp) / "enabled.txt").write_text("0\n")
 (Path(tmp) / "enabled.restore").write_text("1\n")
 paths = Path(tmp) / "openvr" / "openvrpaths.vrpath"   # 最初は無い(SteamVR 未起動の状態)
-env = {**os.environ, "TDC_DIR": tmp, "TDC_DRIVER_DIR": str(drv), "TDC_OPENVR_PATHS": str(paths)}
+env = {**os.environ, "TCF_DIR": tmp, "TCF_DRIVER_DIR": str(drv), "TCF_OPENVR_PATHS": str(paths)}
 srv = subprocess.Popen([sys.executable, "-I", str(ROOT / "tools" / "ui_server.py"), "--mock", "--no-browser",
                         "--port", str(PORT)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 try:
@@ -79,7 +79,7 @@ try:
           "前回の録画中に止まったままの補正は、起動時にオンへ戻す")
     check(st["enabled"] and st["hands"]["left"]["steps"] == [False] * 4, "起動直後: オン・未測定")
     html = urllib.request.urlopen(BASE + "/").read().decode()
-    check("const LIVE = true" in html and "TriggerDriftComp" in html, "画面(app.html)が配信される")
+    check("const LIVE = true" in html and "TriggerCrosstalkFix" in html, "画面(app.html)が配信される")
 
     # ドライバー登録(SteamVR の openvrpaths.vrpath を使う。実物の代わりに一時ファイル)
     d = st["driver"]
@@ -178,17 +178,17 @@ try:
 
     # C++ の補正コアが、作られたテーブルを読める
     tbl = Path(tmp) / "table.txt"
-    exe = os.environ.get("TDC_TEST_COMPENSATE")  # ビルドした test_compensate の場所(無ければ飛ばす)
+    exe = os.environ.get("TCF_TEST_COMPENSATE")  # ビルドした test_compensate の場所(無ければ飛ばす)
     if exe and os.path.exists(exe):
         out = subprocess.run([exe, str(tbl)], capture_output=True, text=True, encoding="utf-8", errors="replace")
         check("ok: fit.py の出力を parse できる" in out.stdout, "C++ コアで table.txt を読めた")
     else:
-        print("skip: TDC_TEST_COMPENSATE が無いので C++ コアでの読み込みは確かめない")
+        print("skip: TCF_TEST_COMPENSATE が無いので C++ コアでの読み込みは確かめない")
     check(any(l.startswith("ring ") for l in tbl.read_text(encoding="utf-8").splitlines()), "table.txt に ring 行が入る")
 
     # ring を読めない古いドライバー(shm version 2)が動いているときは、ring 行を書かずに保存して警告する
     old = subprocess.Popen([sys.executable, "-I", str(ROOT / "tools" / "ui_server.py"), "--mock", "--no-browser",
-                            "--port", str(PORT + 1)], env={**env, "TDC_MOCK_DRIVER_VERSION": "2"},
+                            "--port", str(PORT + 1)], env={**env, "TCF_MOCK_DRIVER_VERSION": "2"},
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         old_base = f"http://127.0.0.1:{PORT + 1}"
