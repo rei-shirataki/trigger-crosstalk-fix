@@ -1,4 +1,5 @@
 // 設定ファイルの読み直しと旧設定フォルダの引き継ぎ(driver/src/config.hpp)のテスト (#21)
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -20,9 +21,19 @@ static int fails = 0;
     else std::printf("ok: %s\n", msg);           \
   } while (0)
 
+// 書くたびに更新時刻を進める。Windows の更新時刻はおよそ 15.6ms 刻みでしか進まないので、
+// 続けて同じ大きさのファイルを書くと、読み直しが「変わっていない」と見なす(テーブル A と B は同じ大きさ)。
+// 実際の保存は人の操作ごとで、間が空くので問題にならない
 static void write(const fs::path& p, const std::string& s) {
-  std::ofstream f(p, std::ios::binary | std::ios::trunc);
-  f << s;
+  static fs::file_time_type last{};
+  {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << s;
+  }
+  auto t = fs::last_write_time(p);
+  if (t <= last) t = last + std::chrono::seconds(1);
+  fs::last_write_time(p, t);
+  last = t;
 }
 
 struct Sink {
