@@ -32,6 +32,9 @@ REACH_BINS = 36
 # これ以上は端で頭打ちしたサンプル。SteamVR に届く値は半径1で頭打ちし、実機の記録では 1.000 ちょうどに並ぶ
 CLIP_R = 0.99
 CLIP_AXIS = 0.98
+TILT_SECTORS = 16
+# 「位置依存は小さい」と言うのに要る、両側で比べられた方向の数(全体の半分)
+TILT_MIN_BOTH = TILT_SECTORS // 2
 
 
 def fit_sat(x, y, bx, by):
@@ -207,7 +210,7 @@ def is_clipped(a):
     return (np.hypot(a[:, 1], a[:, 2]) >= CLIP_R) | (np.abs(a[:, 1]) >= CLIP_AXIS) | (np.abs(a[:, 2]) >= CLIP_AXIS)
 
 
-def tilt_check(c0, c1, base, ox, oy, sectors=16, zone=None):
+def tilt_check(c0, c1, base, ox, oy, sectors=TILT_SECTORS, zone=None):
     """円を描いたときの、トリガー0とトリガー全開の差が方向に依存するか。
 
     トリガー深さのずれを引いたあとの円が、トリガー0 の円と重なれば、ずれは足し算だけで説明できる。
@@ -219,7 +222,8 @@ def tilt_check(c0, c1, base, ox, oy, sectors=16, zone=None):
     circle0 が頭打ちしている向きでは本当の端は「1 以上」としか分からないので、
     補正後の円がそれより内側に落ちた分だけを差として数える(外向きの差はこの記録からは見えない)。
 
-    戻り値: (最大差, 比べられた方向数, 許容幅)。方向数が 0 なら、どの向きも頭打ちしていて判定できない。
+    戻り値: (最大差, 比べられた方向数, 許容幅, そのうち両側で比べられた方向数)。
+    片側だけの比べ方では「位置依存あり」は言えても「無い」とは言えないので、判定は tilt_verdict で両方を見る。
     張り付き中は握り込みの強さが分からないので、デッドゾーンの中央の値を引き、範囲の半分を許容幅にする"""
     centers = np.linspace(0.0, 1.0, len(ox))
 
@@ -264,11 +268,12 @@ def tilt_check(c0, c1, base, ox, oy, sectors=16, zone=None):
     ok = ~np.isnan(d)
     tol = (zone["hi"] - zone["lo"]) / 2 if zone else 0.0
     if not ok.any():
-        return 0.0, 0, float(tol)
+        return 0.0, 0, float(tol), 0
     # 半分以上が頭打ちしている向きは、circle0 の半径が本当の端の下限でしかないので、内側に落ちた分だけを数える
     lower_bound = np.nan_to_num(clip0) >= 0.5
     dev = np.where(lower_bound, np.maximum(0.0, -d), np.abs(d))
-    return float(dev[ok].max()) + 0.0, int(ok.sum()), float(tol)  # + 0.0 で -0.0 を 0.0 にする
+    both = int((ok & ~lower_bound).sum())
+    return float(dev[ok].max()) + 0.0, int(ok.sum()), float(tol), both  # + 0.0 で -0.0 を 0.0 にする
 
 
 def process_hand(data, hand, bins=33):
@@ -290,10 +295,17 @@ def tilt_ok(dev, tol=0.0):
     return dev < 0.03 + tol
 
 
-def tilt_verdict(dev, tol=0.0, sectors=None):
-    """sectors: tilt_check が比べられた方向数。0 なら判定できなかったことを返す"""
-    if sectors == 0:
-        return "円がどの向きも端で頭打ちしていて、位置依存は確認できません(倒しきらない位置での測定が要ります)"
+def tilt_decided(dev, sectors, tol, both):
+    """位置依存の有無を言えるか。差が大きければ片側の比べ方でも「あり」と言えるが、
+    「小さい」と言うには両側で比べられた方向が TILT_MIN_BOTH 以上要る"""
+    return sectors > 0 and (not tilt_ok(dev, tol) or both >= TILT_MIN_BOTH)
+
+
+def tilt_verdict(dev, sectors, tol, both):
+    """tilt_check の戻り値をそのまま受け取る"""
+    if not tilt_decided(dev, sectors, tol, both):
+        return ("円が端で頭打ちしていて一部の向きしか確認できず、位置依存は判定できません"
+                "(倒しきらない位置での測定が要ります)")
     return ("位置依存は小さい。このテーブルで足ります" if tilt_ok(dev, tol) else
             "位置依存あり。倒し具合でもずれ量が変わるので、補正は完全には効きません")
 
@@ -390,7 +402,7 @@ def main():
                 print("  円の記録が足りず、位置依存の確認はできませんでした")
             else:
                 print(f"  位置依存の確認: 方向ごとのずれ量の差 max={tilt[0]:.4f}"
-                      f" (頭打ちしていない {tilt[1]} 方向) → {tilt_verdict(*tilt)}")
+                      f" (比べられた {tilt[1]} 方向、うち両側 {tilt[3]}) → {tilt_verdict(*tilt)}")
         blocks[hand] = fmt_block(hand, ox, oy, d["sat"])
 
     write_blocks(args.out, blocks)

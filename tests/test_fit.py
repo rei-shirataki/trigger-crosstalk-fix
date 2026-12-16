@@ -54,7 +54,7 @@ def additive(x, y):
 
 
 def fmt(res):
-    return "記録不足(None)" if res is None else f"差 {res[0]:.4f} ({res[1]} 方向)"
+    return "記録不足(None)" if res is None else f"差 {res[0]:.4f} ({res[1]} 方向、うち両側 {res[3]})"
 
 
 def run(radius, drift_fn):
@@ -63,16 +63,19 @@ def run(radius, drift_fn):
     return fit.tilt_check(c0, c1, (0.0, 0.0), ox, oy)
 
 
-# 1. 足し算だけのずれ。端で頭打ちしても位置依存とは言わない(修正前は差がずれの大きさ ≈0.4 になっていた)
+# 1. 足し算だけのずれ。端で頭打ちしても「位置依存あり」とは言わない(修正前は差がずれの大きさ ≈0.4 になっていた)
 for radius in (1.0, 1.2, 1.5):
     res = run(radius, additive)
-    check(res is not None and fit.tilt_ok(res[0], res[2]),
-          f"足し算のずれ+頭打ち(物理的な端 {radius}) は位置依存なし: {fmt(res)}")
+    check(res is not None and fit.tilt_ok(res[0], res[2]) and "位置依存あり" not in fit.tilt_verdict(*res),
+          f"足し算のずれ+頭打ち(物理的な端 {radius}) で位置依存ありと言わない: {fmt(res)}")
+    # circle0 が全周で頭打ちしているので、片側の比べ方しかできない。「小さい」とも言わない
+    check(not fit.tilt_decided(*res) and "判定できません" in fit.tilt_verdict(*res),
+          f"同じ記録で、片側しか比べられないので判定できないと言う(物理的な端 {radius})")
 
 # 2. ほとんど頭打ちしない円なら、足し算のずれは両側とも比べられて差はほぼ 0
 res = run(0.7, additive)
-check(res is not None and res[1] >= 8 and res[0] < 0.01,
-      f"頭打ちしない円の足し算のずれ: {fmt(res)}")
+check(res is not None and res[3] >= fit.TILT_MIN_BOTH and res[0] < 0.01 and fit.tilt_decided(*res)
+      and "小さい" in fit.tilt_verdict(*res), f"頭打ちしない円の足し算のずれは「小さい」: {fmt(res)}")
 
 
 # 3. 本物の位置依存(倒した向きによってずれの大きさが変わる)は、ほとんど頭打ちしない円なら見つかる
@@ -93,14 +96,14 @@ def inward_left(x, y):
 
 
 res = run(1.0, inward_left)
-check(res is not None and not fit.tilt_ok(res[0], res[2]),
-      f"端で内側に落ちる位置依存は見つかる: {fmt(res)}")
+check(res is not None and not fit.tilt_ok(res[0], res[2]) and "位置依存あり" in fit.tilt_verdict(*res),
+      f"端で内側に落ちる位置依存は、片側の比べ方でも見つかる: {fmt(res)}")
 
 # 5. どの向きも頭打ちしていれば、比べられる方向は 0 で、判定できないと表示する
 c0 = circle(0.0, 1.5, none)
 c1 = circle(TRIG, 1.5, lambda x, y: (0.05 + 0 * x, 0 * y))
 res = fit.tilt_check(c0, c1, (0.0, 0.0), 0.05 * centers, 0 * centers)
-check(res is not None and res[1] == 0 and "確認できません" in fit.tilt_verdict(*res),
+check(res is not None and res[1] == 0 and "判定できません" in fit.tilt_verdict(*res),
       f"全部頭打ちなら判定できないと言う: {fmt(res) if res is None else fit.tilt_verdict(*res)}")
 
 # 6. 円の記録が少なすぎれば None
