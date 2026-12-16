@@ -341,7 +341,8 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
     if (r.error) { showToast(r.error); return; }
     profiles[hand].dirty = false;
     await refreshStatus();
-    const tilt = r.tilt && !r.tilt.ok ? '。位置依存あり、補正は完全には効きません' : '';
+    const tilt = !r.tilt ? '' : !r.tilt.ok ? '。位置依存あり、補正は完全には効きません'
+      : r.tilt.decided === false ? '。位置依存は判定できませんでした' : '';
     showToast(`${profiles[hand].label}のテーブルを保存しました。ずれ ${r.before_max.toFixed(3)} → ${r.after_max.toFixed(3)}${tilt}`);
   }
 

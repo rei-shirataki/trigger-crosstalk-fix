@@ -112,6 +112,7 @@ g++ -std=c++17 -o test_compensate tests/test_compensate.cpp && ./test_compensate
 python3 tests/gen_synth.py synth.csv && python3 tools/fit.py --csv synth.csv --out table.txt   # フィット
 python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り
 python3 tests/test_consistency.py                                                              # Python と C++ に二重に書いた定数・共有メモリの並びが揃っているか
+python3 tests/test_fit.py                                                                       # 位置依存の確認が、端の頭打ちだけでは警告せず、本物の位置依存は見つけるか
 TDC_TEST_COMPENSATE=./test_compensate python3 tests/e2e_mock.py                                # 擬似コントローラーで 録画→適用→補正 を通す
 python3 tools/ui_server.py --mock                                                              # 実機なしで画面を試す(--browser でブラウザ、--no-browser で画面なし)
 ```
@@ -130,4 +131,6 @@ MSVC では `cl /std:c++17 /utf-8 /EHsc /DNOMINMAX /I<openvr/headers> tests\test
 
 - **静止時の中心のずれ**(トリガーを引かなくても出るずれ)は補正しません。必要なら別のツール(DriftFix の中央補正など)を併用できますが、上の注意の通り同時には使えません。
 - **倒し具合によってずれ量が変わる場合**、1次元のテーブルでは足りません。手順2・3の記録があれば、適用時にそう警告します。
+  ただし端で値が 1.0 に頭打ちした部分は、ずれで押し出された分が失われているので比べられません。比べるのは頭打ちしていない向きだけで、
+  どの向きも頭打ちしているときは「確認できません」と表示します。
 - **端で 1.0 に張り付いた分**は、ずれで押し出されて値が失われているため戻せません。
