@@ -238,6 +238,9 @@ try:
                 b'{"hand": ["left"], "phase": "pull"}'):
         code, r = raw_post("/api/record", bad)
         check(code == 400, f"録画の不正な引数は 500 ではなく 400: {bad.decode()} ({code})")
+    for bad in (b'{"hand": "left", "phase": "nope"}', b'{"hand": "left", "phase": 3}'):
+        code, r = raw_post("/api/reset", bad)
+        check(code == 400, f"リセットの不正な phase は 400: {bad.decode()} ({code})")
     # Content-Length より短い本文で止まったままにしない(期限で切る)
     us.Handler.timeout = 1
     c = socket.create_connection(("127.0.0.1", port), timeout=5)

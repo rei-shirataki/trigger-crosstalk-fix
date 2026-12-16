@@ -899,6 +899,12 @@
     }
   }
 
+  #btnClearHold[hidden] { display: none; }
+  /* ボタンが3つになったので、狭い画面では保存ボタンを次の行に送る(文字を折り返さない) */
+  .apply-actions { flex-wrap: wrap; }
+  .apply-actions button { white-space: nowrap; }
+  .rec-meta { flex: 1; min-width: 0; } /* 録画ボタンの横の長いメッセージは、ボタンでなくメッセージ側を折り返す */
+
   /* ドライバー登録ポップアップ(既存のトークンのみ) */
   .drv-overlay { position: fixed; inset: 0; background: rgba(8, 8, 8, 0.45); display: flex; align-items: center; justify-content: center; z-index: 60; padding: 20px; }
   .drv-overlay[hidden] { display: none; }
@@ -1171,6 +1177,9 @@
           <span>SteamVR再起動不要</span>
         </div>
         <div class="apply-actions">
+          <button type="button" class="btn-secondary" id="btnClearHold" hidden title="手順4の記録だけを消します(手順1〜3は残ります)">
+            <span>手順4を消す</span>
+          </button>
           <button type="button" class="btn-secondary" id="btnReset">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="1 4 1 10 7 10"></polyline>
@@ -1542,6 +1551,8 @@
     const p = profiles[currentHand];
     const doneCount = p.stepsDone.slice(0, 3).filter(Boolean).length;
     stepProgressText.textContent = `${doneCount} / 3 完了`;
+    const btnClearHold = document.getElementById('btnClearHold');
+    if (btnClearHold) btnClearHold.hidden = !(LIVE && p.stepsDone[3]);
 
     stepItems.forEach((item, idx) => {
       const isDone = p.stepsDone[idx];
@@ -1866,6 +1877,16 @@
     await refreshStatus();
     showToast(`${profiles[hand].label}の測定データをリセットしました`);
   }
+
+  document.getElementById('btnClearHold').addEventListener('click', async () => {
+    const hand = currentHand;
+    if (isRecording) { showToast('録画中は消せません'); return; }
+    const r = await api('/api/reset', { hand, phase: 'hold' });
+    if (r.error) { showToast(r.error); return; }
+    profiles[hand].dirty = true;
+    await refreshStatus();
+    showToast(`${profiles[hand].label}の手順4の記録を消しました(手順1〜3は残っています)`);
+  });
 
   // ===== ドライバー登録ポップアップ =====
   const drvOverlay = document.getElementById('drvOverlay');
