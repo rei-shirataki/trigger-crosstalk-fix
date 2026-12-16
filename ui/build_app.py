@@ -7,6 +7,7 @@
   - 見た目はデザインのままだが、2つだけ変える(5d): リアルタイムモニターを周りと同じ明るい色にすることと、
     OS がダークモードのときの暗い配色。どちらも CSS を後ろに足して上書きするだけで、元の CSS は消さない
 """
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -483,4 +484,7 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
 sub("  // Initial render\n  setHand('left');", LIVE_CODE)
 
 (HERE / "app.html").write_text(html, encoding="utf-8")
+# GitHub Actions の Windows ランナーは標準出力が cp1252 で、日本語を print すると落ちる。
+# build_exe.bat で PYTHONUTF8 を立てる手もあるが、このスクリプトを直接動かしたときも落ちないようにここで揃える
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 print("app.html を作りました", len(html), "bytes")
