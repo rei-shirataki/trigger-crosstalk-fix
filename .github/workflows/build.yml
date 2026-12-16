@@ -40,7 +40,7 @@ jobs:
           python tests/test_common.py
           python tests/test_consistency.py
           python tests/test_fit.py
-          TDC_TEST_COMPENSATE="$RUNNER_TEMP/test_compensate" python tests/e2e_mock.py
+          TCF_TEST_COMPENSATE="$RUNNER_TEMP/test_compensate" python tests/e2e_mock.py
 
   # 配布物を作るのはタグと手動実行のときだけ。main へのプッシュや PR のたびに exe を作る必要はない
   windows:
@@ -70,19 +70,19 @@ jobs:
       - name: 配布フォルダにまとめる
         shell: pwsh
         run: |
-          $out = "TriggerDriftComp"
+          $out = "TriggerCrosstalkFix"
           New-Item -ItemType Directory -Force "$out\driver" | Out-Null
-          Copy-Item dist\TriggerDriftComp.exe $out
-          Copy-Item -Recurse build\package\triggerdriftcomp "$out\driver\"
+          Copy-Item dist\TriggerCrosstalkFix.exe $out
+          Copy-Item -Recurse build\package\triggercrosstalkfix "$out\driver\"
           # マルチ構成ジェネレーターは Release\ 以下に出す
-          if (Test-Path build\Release\driver_triggerdriftcomp.dll) {
-            New-Item -ItemType Directory -Force "$out\driver\triggerdriftcomp\bin\win64" | Out-Null
-            Copy-Item build\Release\driver_triggerdriftcomp.dll "$out\driver\triggerdriftcomp\bin\win64\"
+          if (Test-Path build\Release\driver_triggercrosstalkfix.dll) {
+            New-Item -ItemType Directory -Force "$out\driver\triggercrosstalkfix\bin\win64" | Out-Null
+            Copy-Item build\Release\driver_triggercrosstalkfix.dll "$out\driver\triggercrosstalkfix\bin\win64\"
           }
           Copy-Item dist_scripts\install.bat, dist_scripts\uninstall.bat, README.md $out
-          if (-not (Test-Path "$out\driver\triggerdriftcomp\bin\win64\driver_triggerdriftcomp.dll")) { throw "driver dll が見つかりません" }
+          if (-not (Test-Path "$out\driver\triggercrosstalkfix\bin\win64\driver_triggercrosstalkfix.dll")) { throw "driver dll が見つかりません" }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TriggerDriftComp
-          path: TriggerDriftComp
+          name: TriggerCrosstalkFix
+          path: TriggerCrosstalkFix

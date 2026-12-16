@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tools/tdc_common.py のテスト: 録画中の補正の一時停止と復帰、共有メモリの seqlock 読み取り。"""
+"""tools/tcf_common.py のテスト: 録画中の補正の一時停止と復帰、共有メモリの seqlock 読み取り。"""
 import os
 import shutil
 import struct
@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import tdc_common as tc  # noqa: E402
+import tcf_common as tc  # noqa: E402
 
 fails = 0
 
@@ -20,7 +20,7 @@ def check(cond, msg):
         fails += 1
 
 
-cfg = Path(tempfile.mkdtemp(prefix="tdc_common_"))
+cfg = Path(tempfile.mkdtemp(prefix="tcf_common_"))
 try:
     # 補正の一時停止と復帰
     check(tc.get_enabled(cfg), "enabled.txt が無ければオン")
@@ -43,7 +43,7 @@ try:
     # 共有メモリの読み取り(Windows のみ)。ドライバーの代わりに同じ名前の領域へ書く
     if os.name == "nt":
         import mmap
-        tc.RAW_SHM_NAME = "TriggerDriftComp_Raw_test_%d" % os.getpid()
+        tc.RAW_SHM_NAME = "TriggerCrosstalkFix_Raw_test_%d" % os.getpid()
         shm = tc.RawShm()
         writer = mmap.mmap(-1, struct.calcsize(tc.RAW_FMT), tagname=tc.RAW_SHM_NAME)
         now = shm.tick()
@@ -73,6 +73,37 @@ try:
         print("skip: 共有メモリのテストは Windows のみ")
 finally:
     shutil.rmtree(cfg, ignore_errors=True)
+
+# 改名前の設定フォルダからの引き継ぎ
+base = Path(tempfile.mkdtemp(prefix="tcf_migrate_"))
+try:
+    old, new = base / tc.LEGACY_DIR_NAME, base / tc.APP_DIR_NAME
+    check(not tc.migrate_legacy_dir(old, new) and not new.exists(), "旧フォルダが無ければ何もしない")
+    (old / "sub").mkdir(parents=True)
+    (old / "table.txt").write_text("hand left\n", encoding="utf-8")
+    (old / "sub" / "x.txt").write_text("x", encoding="utf-8")
+    check(tc.migrate_legacy_dir(old, new) and (new / "table.txt").read_text(encoding="utf-8") == "hand left\n"
+          and (new / "sub" / "x.txt").exists(), "新フォルダが無ければ旧フォルダの中身をコピーする")
+    check((old / "table.txt").exists(), "旧フォルダは消さずに残す")
+    check(not any(p.name.startswith(new.name + ".migrating") for p in base.iterdir()), "一時フォルダを残さない")
+    (new / "table.txt").write_text("hand right\n", encoding="utf-8")
+    check(not tc.migrate_legacy_dir(old, new) and (new / "table.txt").read_text(encoding="utf-8") == "hand right\n",
+          "新フォルダがあれば上書きしない")
+
+    saved = {k: os.environ.get(k) for k in ("TCF_DIR", "LOCALAPPDATA")}
+    shutil.rmtree(new)
+    os.environ.pop("TCF_DIR", None)
+    os.environ["LOCALAPPDATA"] = str(base)
+    try:
+        check(tc.config_dir() == new and (new / "table.txt").exists(), "config_dir() を呼ぶと旧フォルダから引き継ぐ")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+finally:
+    shutil.rmtree(base, ignore_errors=True)
 
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)

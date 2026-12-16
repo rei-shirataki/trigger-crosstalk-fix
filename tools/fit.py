@@ -19,7 +19,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tdc_common import config_dir, replace_file  # noqa: E402
+from tcf_common import config_dir, replace_file  # noqa: E402
 
 SAT = 0.9995       # これ以上は張り付き(compensate.hpp の kSatTrigger と同じ)
 SAT_MIN = 30       # 握り込みのデッドゾーンを作るのに要る張り付きサンプル数
@@ -528,7 +528,7 @@ def fmt_block(hand, ox, oy, zone=None, ring=None):
 
 
 def write_blocks(path, blocks):
-    lines = ["# triggerdriftcomp table v1 (fit.py で生成)"]
+    lines = ["# triggercrosstalkfix table v1 (fit.py で生成)"]
     for hand in ("left", "right"):
         if hand in blocks:
             lines += blocks[hand]

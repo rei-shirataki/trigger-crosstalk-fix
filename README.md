@@ -1,4 +1,4 @@
-# TriggerDriftComp
+# TriggerCrosstalkFix
 
 [![WARN-LLM GENERATED](https://img.shields.io/badge/WARN-LLM%20GENERATED-FF6347)](https://github.com/40ants/ai-badges)
 
@@ -36,31 +36,31 @@ Quest 3 コントローラーのスティックを TMR に交換したとき、�
 | `tools/ui_server.py` + `ui/app.html` | 設定画面(測定・グラフ・保存と適用)。画面は Juice-1 のデザイン | 測定し直すときだけ |
 | `tools/fit.py` | 記録からトリガー深さごとのずれ量テーブルを作る | 同上 |
 | `tools/measure.py` | 画面を使わないコマンドライン版の測定 | 同上 |
-| `tools/tdc_common.py` | 上の3つが共有する処理(設定フォルダ、補正のオン/オフ、ドライバーの生の値の読み取り) | 同上 |
+| `tools/tcf_common.py` | 上の3つが共有する処理(設定フォルダ、補正のオン/オフ、ドライバーの生の値の読み取り) | 同上 |
 | `core/compensate.hpp` | テーブルの読み込みと補間(依存なし) | ドライバーに組み込み |
 
-設定フォルダ `%LOCALAPPDATA%\TriggerDriftComp\` に `samples.csv` `table.txt` `enabled.txt` を置きます。
+設定フォルダ `%LOCALAPPDATA%\TriggerCrosstalkFix\` に `samples.csv` `table.txt` `enabled.txt` を置きます。
 ドライバーは `table.txt` と `enabled.txt` を約1秒ごとに読み直すので、**適用に SteamVR の再起動は要りません**。
 
 ## 使い方(Windows)
 
 ### 最短: GitHub Actions でビルドした exe 版
 
-設定画面は `TriggerDriftComp.exe`(Python なしで動く単一ファイル)にできます。ドライバーは SteamVR が読み込む DLL なので exe にはならず、
+設定画面は `TriggerCrosstalkFix.exe`(Python なしで動く単一ファイル)にできます。ドライバーは SteamVR が読み込む DLL なので exe にはならず、
 exe と一緒に配布フォルダへまとめます。このフォルダごと GitHub にプッシュして、次のどちらかで `.github/workflows/build.yml` を動かします。
 
 - Actions タブの `build` を `Run workflow` で実行する
 - `v1.0.0` のようなタグをプッシュする
 
-できあがる `TriggerDriftComp` フォルダ(Artifacts からダウンロード)の中身:
+できあがる `TriggerCrosstalkFix` フォルダ(Artifacts からダウンロード)の中身:
 
 ```
-TriggerDriftComp.exe      設定画面(ダブルクリックで専用ウィンドウが開く)
+TriggerCrosstalkFix.exe      設定画面(ダブルクリックで専用ウィンドウが開く)
 install.bat / uninstall.bat   ドライバーの登録 / 登録解除(手動で使いたいとき用)
-driver\triggerdriftcomp\   ドライバー本体
+driver\triggercrosstalkfix\   ドライバー本体
 ```
 
-1. `TriggerDriftComp.exe` を開きます。ドライバーが未登録なら、画面に「ドライバーを登録します」のポップアップが出るので「登録する」を押します(登録は最初の1回だけ)。
+1. `TriggerCrosstalkFix.exe` を開きます。ドライバーが未登録なら、画面に「ドライバーを登録します」のポップアップが出るので「登録する」を押します(登録は最初の1回だけ)。
    - 登録済みかどうかは SteamVR の設定ファイル `openvrpaths.vrpath` を見て判断します。SteamVR を一度も起動していないと、このファイルが無いので、先に SteamVR を起動してください。
    - 「あとで」で閉じても、画面上部の「ドライバー未登録」を押せば再表示できます。
    - 登録は SteamVR 付属の `vrpathreg.exe` で行い、使えないときは `openvrpaths.vrpath` を直接書き換えます(書き換え前に `.bak` を残します)。
@@ -69,7 +69,7 @@ driver\triggerdriftcomp\   ドライバー本体
 
 ポップアップを使わず手動で登録したいときは、SteamVR を終了して `install.bat` を実行してください(解除は `uninstall.bat`)。
 
-Actions を使わず手元で作るなら、Python 3.10 以上の PC で `build_exe.bat` を実行すると `dist\TriggerDriftComp.exe` ができます(ドライバーは下の手順 1)。
+Actions を使わず手元で作るなら、Python 3.10 以上の PC で `build_exe.bat` を実行すると `dist\TriggerCrosstalkFix.exe` ができます(ドライバーは下の手順 1)。
 exe は約30MBです(numpy を含むため)。設定画面は専用ウィンドウ(Windows 標準の Edge WebView2)で開き、ウィンドウを閉じると終了します。
 Windows がダークモードなら、画面も暗い配色になります。コンソールは開きません。起動時のメッセージやエラーは設定フォルダの `ui.log` に書かれます。
 WebView2 が使えない PC ではブラウザで開き、終了用の小さなダイアログが出ます(OK で終了)。
@@ -82,11 +82,11 @@ cmake -S driver -B build -A x64 -DOPENVR_HEADERS=C:\path\to\openvr\headers
 cmake --build build --config Release
 ```
 
-`build\package\triggerdriftcomp\` ができます(`driver.vrdrivermanifest` と `bin\win64\driver_triggerdriftcomp.dll`)。
+`build\package\triggercrosstalkfix\` ができます(`driver.vrdrivermanifest` と `bin\win64\driver_triggercrosstalkfix.dll`)。
 このフォルダを SteamVR に登録します。
 
 ```
-"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrpathreg.exe" adddriver C:\...\build\package\triggerdriftcomp
+"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrpathreg.exe" adddriver C:\...\build\package\triggercrosstalkfix
 ```
 
 SteamVR を再起動します。**DriftFix など、入力に介入する他のツールとは同時に使わないでください。**
@@ -98,7 +98,7 @@ pip install openvr numpy pywebview
 python tools\ui_server.py
 ```
 
-(exe 版なら `TriggerDriftComp.exe` を開くだけです。)設定画面のウィンドウが開きます。ブラウザで開きたいときは `--browser` を付けます(`http://127.0.0.1:8765/`。使用中なら空いているポート)。左右を選び、手順1〜3を順に録画して、「テーブルを保存して適用」を押します。
+(exe 版なら `TriggerCrosstalkFix.exe` を開くだけです。)設定画面のウィンドウが開きます。ブラウザで開きたいときは `--browser` を付けます(`http://127.0.0.1:8765/`。使用中なら空いているポート)。左右を選び、手順1〜3を順に録画して、「テーブルを保存して適用」を押します。
 
 1. スティックを離したまま、トリガーを最後までゆっくり何度か引く。引き切ったら、強弱をつけて握り込む(このデータでテーブルを作ります)
    - トリガーの値は引き切ると 1.0 で止まりますが、そこから握り込むとコントローラーがたわんで、ずれがさらに増えます。
@@ -121,7 +121,7 @@ python tools\ui_server.py
 
 ### 3. うまくいっているか確認する
 
-SteamVR のログ `C:\Program Files (x86)\Steam\logs\vrserver.txt` で `[TriggerDriftComp]` を探します。
+SteamVR のログ `C:\Program Files (x86)\Steam\logs\vrserver.txt` で `[TriggerCrosstalkFix]` を探します。
 
 - `component /input/joystick/x ... <- 補正に使う` が出ていれば、フックは入力を捕まえています
 - 約30秒ごとに `稼働状況: create=... update=... 補正した回数=... 送り直した回数=...` が出ます
@@ -132,6 +132,13 @@ SteamVR のログ `C:\Program Files (x86)\Steam\logs\vrserver.txt` で `[Trigger
   - `スティック軸=0`: 入力は届いているが、スティックの部品を捕まえていない(フックより前に部品が作られた可能性)
 - `table.txt` を消すと、約1秒後に補正をやめて素通しになります
 
+### 旧版(TriggerDriftComp)から移行する
+
+このツールは以前 `TriggerDriftComp` という名前でした。旧版を使っていた場合は、次のように引き継がれます。
+
+- **測定結果**: 新しい設定フォルダ `%LOCALAPPDATA%\TriggerCrosstalkFix\` が無ければ、設定画面かドライバーの起動時に、旧フォルダ `%LOCALAPPDATA%\TriggerDriftComp\` の中身をコピーします。測定し直す必要はありません。旧フォルダは消さずに残すので、不要になったら手で消してください
+- **ドライバーの登録**: 旧ドライバー `triggerdriftcomp` が登録されたままだと、新旧の両方が補正して二重にかかります。設定画面は旧版の登録を見つけると「ドライバー未登録」と表示するので、ポップアップの「登録する」を押してください。新版を登録し、旧版の登録を外します。`install.bat` で手動登録したときは旧版を外さないので、先に旧版のフォルダの `uninstall.bat` を実行してください
+
 ## テスト(Linux と Windows(MSVC)で実施済み)
 
 ```
@@ -141,7 +148,7 @@ python3 tests/gen_synth.py synth.csv && python3 tools/fit.py --csv synth.csv --o
 python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り
 python3 tests/test_consistency.py                                                              # Python と C++ に二重に書いた定数・共有メモリの並びが揃っているか
 python3 tests/test_fit.py                                                                       # 位置依存の確認(端の頭打ちだけでは警告しないか)と、手順4から位置依存の補正を作れるか
-TDC_TEST_COMPENSATE=./test_compensate python3 tests/e2e_mock.py                                # 擬似コントローラーで 録画→適用→補正 を通す
+TCF_TEST_COMPENSATE=./test_compensate python3 tests/e2e_mock.py                                # 擬似コントローラーで 録画→適用→補正 を通す
 python3 tools/ui_server.py --mock                                                              # 実機なしで画面を試す(--browser でブラウザ、--no-browser で画面なし)
 ```
 

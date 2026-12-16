@@ -2,9 +2,9 @@
 chcp 65001 >nul
 rem SteamVR にドライバーを登録する。SteamVR は終了してから実行すること
 setlocal EnableDelayedExpansion
-set "DRV=%~dp0driver\triggerdriftcomp"
+set "DRV=%~dp0driver\triggercrosstalkfix"
 if not exist "%DRV%\driver.vrdrivermanifest" (
-  echo driver\triggerdriftcomp が見つかりません。zip を展開したフォルダで実行してください
+  echo driver\triggercrosstalkfix が見つかりません。zip を展開したフォルダで実行してください
   exit /b 1
 )
 
@@ -23,6 +23,12 @@ if not exist "!VRPATHREG!" (
   exit /b 1
 )
 "!VRPATHREG!" adddriver "%DRV%" || exit /b 1
+rem 旧名のドライバーが残っていると補正が二重にかかる。パスが分からないので外すのは利用者に任せ、ここでは知らせるだけ
+findstr /i "triggerdriftcomp" "%LOCALAPPDATA%\openvr\openvrpaths.vrpath" >nul 2>&1 && (
+  echo.
+  echo [注意] 旧版 TriggerDriftComp のドライバーが登録されたままです。補正が二重にかかるので、
+  echo        旧版のフォルダの uninstall.bat を実行するか、TriggerCrosstalkFix.exe の登録ボタンで外してください。
+)
 echo.
 echo 登録しました。SteamVR を起動し直してください。
-echo 次に TriggerDriftComp.exe を開いて測定します。
+echo 次に TriggerCrosstalkFix.exe を開いて測定します。

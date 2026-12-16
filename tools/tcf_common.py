@@ -4,6 +4,7 @@ import しただけでは何も書かない(設定フォルダは config_dir() �
 """
 import csv
 import os
+import shutil
 import struct
 import time
 from pathlib import Path
@@ -11,12 +12,36 @@ from pathlib import Path
 HANDS = ("left", "right")
 CSV_HEADER = ["hand", "phase", "time", "trigger", "x", "y"]
 
+APP_DIR_NAME = "TriggerCrosstalkFix"
+LEGACY_DIR_NAME = "TriggerDriftComp"  # 改名前の設定フォルダ。測定結果を引き継ぐために見る
+
+
+def migrate_legacy_dir(old, new):
+    """新しいフォルダが無く、古いフォルダがあれば、中身ごとコピーする。コピーしたら True。
+    一時フォルダへコピーしてから名前を変えるので、途中で失敗しても半端な新フォルダは残らない。
+    ドライバー(driver.cpp の migrate_legacy_dir)も同じことをするので、先に済んでいれば何もしない"""
+    # move にしないのは、旧ドライバーが旧フォルダのファイルを開いていると Windows では失敗するのと、
+    # 旧フォルダを退避として残しておきたいから
+    old, new = Path(old), Path(new)
+    if new.exists() or not old.is_dir():
+        return False
+    tmp = new.with_name(f"{new.name}.migrating-{os.getpid()}")
+    try:
+        shutil.copytree(old, tmp)
+        os.rename(tmp, new)
+        return True
+    except OSError:
+        # ドライバーが先に作り終えていたなど。そのときは新フォルダをそのまま使う
+        shutil.rmtree(tmp, ignore_errors=True)
+        return False
+
 
 def config_dir():
-    d = os.environ.get("TDC_DIR")
+    d = os.environ.get("TCF_DIR")
     if not d:
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-        d = str(Path(base) / "TriggerDriftComp")
+        base = Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
+        d = base / APP_DIR_NAME
+        migrate_legacy_dir(base / LEGACY_DIR_NAME, d)
     p = Path(d)
     p.mkdir(parents=True, exist_ok=True)
     return p
@@ -127,7 +152,7 @@ def cancel_resume(cfg=None):
 
 # ---------- ドライバーが受け取った生の値(共有メモリ) ----------
 # driver/src/hook.hpp の RawShared と同じ配置
-RAW_SHM_NAME = "TriggerDriftComp_Raw"
+RAW_SHM_NAME = "TriggerCrosstalkFix_Raw"
 RAW_HEAD_FMT = "<II"
 RAW_HAND_FMT = "<fffIQ"
 RAW_FMT = RAW_HEAD_FMT + RAW_HAND_FMT[1:] * 2

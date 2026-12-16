@@ -1,7 +1,7 @@
-// TriggerDriftComp: SteamVR ドライバー本体。
+// TriggerCrosstalkFix: SteamVR ドライバー本体。
 // vrserver に読み込まれ、IVRDriverInput をフックして、トリガー深さに応じたスティック補正をかける。
 //
-// 設定フォルダ: %LOCALAPPDATA%/TriggerDriftComp (Windows のパス区切りは \ だが、コメント末尾に置くと次の行を巻き込む)
+// 設定フォルダ: %LOCALAPPDATA%/TriggerCrosstalkFix (Windows のパス区切りは \ だが、コメント末尾に置くと次の行を巻き込む)
 //   table.txt   fit.py / 設定画面が書くずれ量テーブル。更新すると再起動なしで反映される
 //   enabled.txt  "0" なら補正オフ、それ以外(無い場合も)はオン
 #include <openvr_driver.h>
@@ -17,9 +17,9 @@
 #include "hook.hpp"
 
 #ifdef _WIN32
-#define TDC_EXPORT extern "C" __declspec(dllexport)
+#define TCF_EXPORT extern "C" __declspec(dllexport)
 #else
-#define TDC_EXPORT extern "C" __attribute__((visibility("default")))
+#define TCF_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
 namespace fs = std::filesystem;
@@ -27,13 +27,38 @@ namespace fs = std::filesystem;
 namespace {
 
 void log_line(const std::string& s) {
-  if (vr::VRDriverLog()) vr::VRDriverLog()->Log(("[TriggerDriftComp] " + s + "\n").c_str());
+  if (vr::VRDriverLog()) vr::VRDriverLog()->Log(("[TriggerCrosstalkFix] " + s + "\n").c_str());
 }
 
-fs::path config_dir() {
+fs::path config_base() {
   const char* base = std::getenv("LOCALAPPDATA");
   if (!base) base = std::getenv("HOME");
-  return fs::path(base ? base : ".") / "TriggerDriftComp";
+  return fs::path(base ? base : ".");
+}
+
+fs::path config_dir() { return config_base() / "TriggerCrosstalkFix"; }
+
+// 改名前の設定フォルダ。新しいフォルダが無ければ、ここから測定結果を引き継ぐ
+fs::path legacy_config_dir() { return config_base() / "TriggerDriftComp"; }
+
+// 新しいフォルダが無く、古いフォルダがあれば中身ごとコピーする。コピーしたら true。
+// 設定画面(tcf_common.py の migrate_legacy_dir)も同じことをするので、どちらが先に起動しても引き継げる。
+// move にしないのは、旧ドライバーが旧フォルダのファイルを開いていると Windows では失敗するのと、
+// 旧フォルダを退避として残しておきたいから
+bool migrate_legacy_dir(const fs::path& old_dir, const fs::path& new_dir) {
+  std::error_code ec;
+  if (fs::exists(new_dir, ec) || !fs::is_directory(old_dir, ec)) return false;
+  // 一時フォルダへコピーしてから名前を変え、途中で失敗しても半端な新フォルダを残さない
+  fs::path tmp = new_dir;
+  tmp += ".migrating-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  fs::copy(old_dir, tmp, fs::copy_options::recursive, ec);
+  if (!ec) fs::rename(tmp, new_dir, ec);
+  if (ec) {
+    std::error_code ignore;
+    fs::remove_all(tmp, ignore);  // 設定画面が先に作り終えていたなど。そのときは新フォルダをそのまま使う
+    return false;
+  }
+  return true;
 }
 
 bool read_file(const fs::path& p, std::string& out) {
@@ -50,11 +75,14 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   vr::EVRInitError Init(vr::IVRDriverContext* ctx) override {
     VR_INIT_SERVER_DRIVER_CONTEXT(ctx);
     dir_ = config_dir();
+    if (migrate_legacy_dir(legacy_config_dir(), dir_)) {
+      log_line("旧設定フォルダ " + legacy_config_dir().string() + " の中身を引き継ぎました");
+    }
     std::error_code ec;
     fs::create_directories(dir_, ec);
     log_line("起動。設定フォルダ: " + dir_.string());
 
-    tdc_hook::Env env;
+    tcf_hook::Env env;
     env.log = log_line;
     env.role_of = [](uint64_t container) {
       vr::ETrackedPropertyError e = vr::TrackedProp_Success;
@@ -62,7 +90,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       if (e != vr::TrackedProp_Success) return 0;
       return role == vr::TrackedControllerRole_LeftHand ? 1 : (role == vr::TrackedControllerRole_RightHand ? 2 : 0);
     };
-    if (!tdc_hook::Hook::instance().install(vr::VRDriverInput(), env)) {
+    if (!tcf_hook::Hook::instance().install(vr::VRDriverInput(), env)) {
       log_line("フックの差し込みに失敗しました。補正は無効です");
     } else {
       log_line("フックを差し込みました");
@@ -73,7 +101,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   }
 
   void Cleanup() override {
-    tdc_hook::Hook::instance().uninstall();
+    tcf_hook::Hook::instance().uninstall();
     log_line("終了");
   }
 
@@ -105,7 +133,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   }
 
   void reload(bool first) {
-    auto& hook = tdc_hook::Hook::instance();
+    auto& hook = tcf_hook::Hook::instance();
 
     const fs::path tp = dir_ / "table.txt";
     const auto tm = mtime(tp);
@@ -113,9 +141,9 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       std::string text;
       if (read_file(tp, text)) {
         table_mtime_ = tm;
-        tdc::Tables t;
+        tcf::Tables t;
         std::string err;
-        if (tdc::parse_tables(text, t, &err)) {
+        if (tcf::parse_tables(text, t, &err)) {
           hook.set_tables(t);
           table_loaded_ = true;
           log_line(std::string("table.txt を読み込みました (左:") + (t.left.valid() ? "あり" : "なし") +
@@ -127,7 +155,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         // ファイルが無い。消されたのなら、古いテーブルで補正し続けないようにやめる
         table_mtime_ = tm;
         if (table_loaded_) {
-          hook.set_tables(tdc::Tables{});
+          hook.set_tables(tcf::Tables{});
           table_loaded_ = false;
           log_line("table.txt が無くなったので、補正をやめて素通しにします");
         } else if (first) {
@@ -160,12 +188,12 @@ class Provider : public vr::IServerTrackedDeviceProvider {
 
   // warn: 起動から1分たったか。それより前は部品の作成が終わっていないことがあり、警告すると誤報になる
   void report_stats(bool warn) {
-    const auto s = tdc_hook::Hook::instance().stats();
+    const auto s = tcf_hook::Hook::instance().stats();
     log_line("稼働状況: create=" + std::to_string(s.creates) + " update=" + std::to_string(s.updates) +
              " 補正した回数=" + std::to_string(s.corrected) + " 送り直した回数=" + std::to_string(s.resent) +
              " スティック軸=" + std::to_string(s.tracked_sticks));
     if (warn) {
-      const std::string w = tdc_hook::Hook::diagnose(s);
+      const std::string w = tcf_hook::Hook::diagnose(s);
       if (!w.empty()) log_line("警告: 1分たっても補正が効いていない可能性があります。" + w);
     }
   }
@@ -182,7 +210,7 @@ Provider g_provider;
 
 }  // namespace
 
-TDC_EXPORT void* HmdDriverFactory(const char* name, int* return_code) {
+TCF_EXPORT void* HmdDriverFactory(const char* name, int* return_code) {
   if (std::strcmp(name, vr::IServerTrackedDeviceProvider_Version) == 0) return &g_provider;
   if (return_code) *return_code = vr::VRInitError_Init_InterfaceNotFound;
   return nullptr;

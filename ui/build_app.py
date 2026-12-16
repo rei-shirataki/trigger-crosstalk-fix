@@ -403,6 +403,7 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
     if (mode === 'ask') {
       drvTitle.textContent = 'ドライバーを登録します';
       drvBody.textContent = 'スティックの補正に使うドライバーを SteamVR に登録します。登録は最初の1回だけです。'
+        + (d.legacy && d.legacy.length ? ' 旧版(TriggerDriftComp)のドライバーが登録されているので、二重に補正しないよう、その登録は外します。' : '')
         + (d.steamvr_running ? ' 登録したあと、起動中の SteamVR を一度終了して起動し直してください。' : '');
       if (!d.paths_file) {
         drvBody.textContent = 'SteamVR をまだ一度も起動していないようです。先に SteamVR を起動してから、もう一度このウィンドウを開いてください。';

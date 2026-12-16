@@ -9,7 +9,7 @@
 ウィンドウを閉じると終了する。
 
 画面は ../ui/app.html。測定・フィット・適用は measure.py / fit.py と同じ処理を使う。
-設定フォルダ(既定 %LOCALAPPDATA%/TriggerDriftComp、環境変数 TDC_DIR で変更可)に
+設定フォルダ(既定 %LOCALAPPDATA%/TriggerCrosstalkFix、環境変数 TCF_DIR で変更可)に
 samples.csv, table.txt, enabled.txt を置く。ドライバーは table.txt と enabled.txt を約1秒ごとに読み直す。
 """
 import argparse
@@ -30,7 +30,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit  # noqa: E402
-from tdc_common import (HANDS, RAW_RING_VERSION, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
+from tcf_common import (HANDS, RAW_RING_VERSION, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
                         get_enabled as _get_enabled, pause_enabled, resume_enabled, save_phase_rows,
                         set_enabled as _set_enabled)
 
@@ -114,7 +114,7 @@ def lerp_table(arr, t):
 
 # ---------- SteamVR へのドライバー登録 ----------
 def openvr_paths_file():
-    p = os.environ.get("TDC_OPENVR_PATHS")  # テスト用の差し替え
+    p = os.environ.get("TCF_OPENVR_PATHS")  # テスト用の差し替え
     if p:
         return Path(p)
     base = os.environ.get("LOCALAPPDATA")
@@ -124,20 +124,20 @@ def openvr_paths_file():
 
 
 def find_driver_dir():
-    """配布フォルダの driver/triggerdriftcomp を探す。見つからなければ (None, 理由)"""
+    """配布フォルダの driver/triggercrosstalkfix を探す。見つからなければ (None, 理由)"""
     cands = []
-    env = os.environ.get("TDC_DRIVER_DIR")
+    env = os.environ.get("TCF_DRIVER_DIR")
     if env:
         cands.append(Path(env))
     if getattr(sys, "frozen", False):
-        cands.append(Path(sys.executable).resolve().parent / "driver" / "triggerdriftcomp")
-    cands += [ROOT / "driver" / "triggerdriftcomp", ROOT / "build" / "package" / "triggerdriftcomp"]
+        cands.append(Path(sys.executable).resolve().parent / "driver" / "triggercrosstalkfix")
+    cands += [ROOT / "driver" / "triggercrosstalkfix", ROOT / "build" / "package" / "triggercrosstalkfix"]
     for c in cands:
         if (c / "driver.vrdrivermanifest").exists():
-            if os.name == "nt" and not (c / "bin" / "win64" / "driver_triggerdriftcomp.dll").exists():
-                return None, "driver_triggerdriftcomp.dll がありません"
+            if os.name == "nt" and not (c / "bin" / "win64" / "driver_triggercrosstalkfix.dll").exists():
+                return None, "driver_triggercrosstalkfix.dll がありません"
             return c.resolve(), None
-    return None, "driver\\triggerdriftcomp が見つかりません"
+    return None, "driver\\triggercrosstalkfix が見つかりません"
 
 
 def _norm(p):
@@ -159,15 +159,26 @@ def steamvr_running():
         return False
 
 
+# 改名前のドライバーのフォルダ名。これが登録されたままだと、新旧の両方が vtable をフックして補正が二重にかかる
+LEGACY_DRIVER_NAME = "triggerdriftcomp"
+
+
+def _legacy_entries(ext):
+    # os.path.basename は Linux だと \ で区切らないので、テストを CI(Linux)でも通すために両方で区切る
+    return [e for e in ext if str(e).rstrip("\\/").replace("\\", "/").rsplit("/", 1)[-1].lower() == LEGACY_DRIVER_NAME]
+
+
 def driver_status():
     d, why = find_driver_dir()
     pf = openvr_paths_file()
     info = {"dir_found": d is not None, "dir_error": why, "paths_file": pf.exists(), "registered": False,
-            "steamvr_running": steamvr_running()}
+            "legacy": [], "steamvr_running": steamvr_running()}
     if d is not None and pf.exists():
         try:
             ext = _read_paths().get("external_drivers") or []
-            info["registered"] = any(_norm(e) == _norm(d) for e in ext)
+            info["legacy"] = _legacy_entries(ext)
+            # 旧版が残っているうちは未登録として扱い、登録のポップアップで外してもらう
+            info["registered"] = any(_norm(e) == _norm(d) for e in ext) and not info["legacy"]
         except (OSError, ValueError) as e:
             info["dir_error"] = f"openvrpaths.vrpath を読めません: {e}"
     return info
@@ -183,26 +194,34 @@ def register_driver():
         return {"error": "SteamVR をまだ一度も起動していないようです。SteamVR を起動してから、もう一度試してください"}, 409
     d, _ = find_driver_dir()
     pf = openvr_paths_file()
+    legacy = st["legacy"]
     method = None
     try:
         data = _read_paths()
+        has_new = any(_norm(e) == _norm(d) for e in data.get("external_drivers") or [])
         # 公式ツール vrpathreg があればそれを使う(SteamVR の場所は同じファイルの runtime に書いてある)
         if os.name == "nt":
             for rt in data.get("runtime") or []:
                 exe = Path(rt) / "bin" / "win64" / "vrpathreg.exe"
                 if exe.exists():
-                    r = subprocess.run([str(exe), "adddriver", str(d)], capture_output=True, text=True,
-                                       timeout=20, creationflags=0x08000000)
-                    if r.returncode == 0:
+                    cmds = ([] if has_new else [["adddriver", str(d)]]) + [["removedriver", e] for e in legacy]
+                    ok = True
+                    for c in cmds:
+                        r = subprocess.run([str(exe), *c], capture_output=True, text=True,
+                                           timeout=20, creationflags=0x08000000)
+                        ok = ok and r.returncode == 0
+                    if ok and driver_status()["registered"]:
                         method = "vrpathreg"
                     break
-        if method is None:  # vrpathreg が使えないときは、同じ内容を直接書く
+        if method is None:  # vrpathreg が使えない・効かなかったときは、同じ内容を直接書く
             bak = pf.with_name(pf.name + ".bak")
             if not bak.exists():
                 shutil.copy2(pf, bak)
             data = _read_paths()
             ext = data.get("external_drivers") or []
-            ext.append(str(d))
+            ext = [e for e in ext if e not in _legacy_entries(ext)]
+            if not any(_norm(e) == _norm(d) for e in ext):
+                ext.append(str(d))
             data["external_drivers"] = ext
             tmp = pf.with_name(pf.name + ".tmp")
             tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -213,7 +232,7 @@ def register_driver():
     st = driver_status()
     if not st["registered"]:
         return {"error": "登録したはずですが、確認できませんでした。install.bat を試してください"}, 500
-    return {"registered": True, "method": method, "steamvr_running": st["steamvr_running"]}
+    return {"registered": True, "method": method, "removed_legacy": legacy, "steamvr_running": st["steamvr_running"]}
 
 
 # ---------- コントローラー入力 ----------
@@ -304,7 +323,7 @@ class MockReader(Reader):
         self.vr_ok = True
         self.recorder_getter = recorder_getter
         # e2e で古いドライバーを模擬する(既定は ring を読める版)
-        self.driver_version = int(os.environ.get("TDC_MOCK_DRIVER_VERSION", RAW_RING_VERSION))
+        self.driver_version = int(os.environ.get("TCF_MOCK_DRIVER_VERSION", RAW_RING_VERSION))
         self.t0 = time.time()
         self._cache = {}
         threading.Thread(target=self.loop, daemon=True).start()
@@ -576,7 +595,7 @@ STATE = State()
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "TriggerDriftComp"
+    server_version = "TriggerCrosstalkFix"
 
     def log_message(self, *a):  # 毎回のアクセスログは出さない
         pass
@@ -640,7 +659,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": f"内部エラー: {e}"})
 
 
-WINDOW_TITLE = "TriggerDriftComp"
+WINDOW_TITLE = "TriggerCrosstalkFix"
 
 
 def open_window(url):

@@ -20,55 +20,55 @@ int main(int argc, char** argv) {
   const char* txt =
       "# test\n"
       "hand left\nbins 3\noff_x 0 0.1 0.3\noff_y 0 0 -0.2\n";
-  tdc::Tables t;
+  tcf::Tables t;
   std::string err;
-  CHECK(tdc::parse_tables(txt, t, &err), "parse ok");
+  CHECK(tcf::parse_tables(txt, t, &err), "parse ok");
   CHECK(t.left.valid() && !t.right.valid(), "left だけ有効");
-  CHECK(near(tdc::lookup(t.left.off_x, 0.0f), 0.0f), "t=0 でずれ0");
-  CHECK(near(tdc::lookup(t.left.off_x, 0.25f), 0.05f), "t=0.25 は線形補間");
-  CHECK(near(tdc::lookup(t.left.off_x, 1.0f), 0.3f), "t=1 で最大");
-  CHECK(near(tdc::lookup(t.left.off_x, 2.0f), 0.3f), "t が範囲外なら端に丸める");
-  CHECK(near(tdc::correct_axis(t.left.off_x, 1.0f, 0.3f), 0.0f), "ずれ分を引く");
-  CHECK(near(tdc::correct_axis(t.left.off_y, 1.0f, 0.0f), 0.2f), "負のずれは足される");
-  CHECK(near(tdc::correct_axis(t.left.off_x, 1.0f, -0.9f), -1.0f), "[-1,1] に丸める");
-  CHECK(near(tdc::correct_axis(t.right.off_x, 1.0f, 0.5f), 0.5f), "無効テーブルは素通し");
+  CHECK(near(tcf::lookup(t.left.off_x, 0.0f), 0.0f), "t=0 でずれ0");
+  CHECK(near(tcf::lookup(t.left.off_x, 0.25f), 0.05f), "t=0.25 は線形補間");
+  CHECK(near(tcf::lookup(t.left.off_x, 1.0f), 0.3f), "t=1 で最大");
+  CHECK(near(tcf::lookup(t.left.off_x, 2.0f), 0.3f), "t が範囲外なら端に丸める");
+  CHECK(near(tcf::correct_axis(t.left.off_x, 1.0f, 0.3f), 0.0f), "ずれ分を引く");
+  CHECK(near(tcf::correct_axis(t.left.off_y, 1.0f, 0.0f), 0.2f), "負のずれは足される");
+  CHECK(near(tcf::correct_axis(t.left.off_x, 1.0f, -0.9f), -1.0f), "[-1,1] に丸める");
+  CHECK(near(tcf::correct_axis(t.right.off_x, 1.0f, 0.5f), 0.5f), "無効テーブルは素通し");
 
   // 張り付き時のデッドゾーン: 向き (0.6,0.8)、中心の射影 c=0、範囲 0.02〜0.10、横ずれ 0.01
-  tdc::Tables st;
-  CHECK(tdc::parse_tables("hand left\nbins 2\noff_x 0 0.3\noff_y 0 0.3\nsat 0.6 0.8 0 0.02 0.10 0.01\n", st, &err),
+  tcf::Tables st;
+  CHECK(tcf::parse_tables("hand left\nbins 2\noff_x 0 0.3\noff_y 0 0.3\nsat 0.6 0.8 0 0.02 0.10 0.01\n", st, &err),
         "sat 行を parse できる");
   CHECK(st.left.sat.valid && near(st.left.sat.hi, 0.10f), "sat の値を読める");
   float ox, oy;
   const float nx = -0.8f * 0.01f, ny = 0.6f * 0.01f;  // 横ずれ 0.01 の分
-  tdc::correct_xy(st.left, 1.0f, 0.6f * 0.06f + nx, 0.8f * 0.06f + ny, &ox, &oy);
+  tcf::correct_xy(st.left, 1.0f, 0.6f * 0.06f + nx, 0.8f * 0.06f + ny, &ox, &oy);
   CHECK(near(ox, 0.0f) && near(oy, 0.0f), "張り付き中、握り込みの範囲内のずれは全部消える");
-  tdc::correct_xy(st.left, 1.0f, 0.6f * 0.03f + nx, 0.8f * 0.03f + ny, &ox, &oy);
+  tcf::correct_xy(st.left, 1.0f, 0.6f * 0.03f + nx, 0.8f * 0.03f + ny, &ox, &oy);
   CHECK(near(ox, 0.0f) && near(oy, 0.0f), "軽く握り込んだだけのずれも消える(引きすぎない)");
   // mid を書いていないので (lo+hi)/2 = 0.06。範囲の外で kSatBlend(0.25) 離れると mid を引く
-  tdc::correct_xy(st.left, 1.0f, 0.6f * 0.5f + nx, 0.8f * 0.5f + ny, &ox, &oy);
+  tcf::correct_xy(st.left, 1.0f, 0.6f * 0.5f + nx, 0.8f * 0.5f + ny, &ox, &oy);
   CHECK(near(ox, 0.6f * 0.44f) && near(oy, 0.8f * 0.44f), "ずれと同じ向きに大きく倒すと、上限ではなく中央値を引く");
-  tdc::correct_xy(st.left, 1.0f, 0.6f * 0.15f + nx, 0.8f * 0.15f + ny, &ox, &oy);
+  tcf::correct_xy(st.left, 1.0f, 0.6f * 0.15f + nx, 0.8f * 0.15f + ny, &ox, &oy);
   CHECK(near(ox, 0.6f * (0.15f - 0.092f)) && near(oy, 0.8f * (0.15f - 0.092f)), "範囲を少し超えたところは上限から中央値へ連続に寄せる");
-  tdc::correct_xy(st.left, 1.0f, -0.6f * 0.5f + nx, -0.8f * 0.5f + ny, &ox, &oy);
+  tcf::correct_xy(st.left, 1.0f, -0.6f * 0.5f + nx, -0.8f * 0.5f + ny, &ox, &oy);
   CHECK(near(ox, -0.6f * 0.56f) && near(oy, -0.8f * 0.56f), "ずれと逆向きに大きく倒しても、下限ではなく中央値を引く");
-  tdc::correct_xy(st.left, 1.0f, -0.8f * 0.5f + 0.6f * 0.05f + nx, 0.6f * 0.5f + 0.8f * 0.05f + ny, &ox, &oy);
+  tcf::correct_xy(st.left, 1.0f, -0.8f * 0.5f + 0.6f * 0.05f + nx, 0.6f * 0.5f + 0.8f * 0.05f + ny, &ox, &oy);
   CHECK(near(ox, -0.8f * 0.5f) && near(oy, 0.6f * 0.5f), "線と直交する向きの操作はそのまま通る");
-  tdc::correct_xy(st.left, 0.99f, 0.5f, 0.5f, &ox, &oy);
+  tcf::correct_xy(st.left, 0.99f, 0.5f, 0.5f, &ox, &oy);
   CHECK(near(ox, 0.5f - 0.297f) && near(oy, 0.5f - 0.297f), "トリガー 0.99 ではテーブルを使う");
-  tdc::correct_xy(t.left, 1.0f, 0.3f, 0.0f, &ox, &oy);
+  tcf::correct_xy(t.left, 1.0f, 0.3f, 0.0f, &ox, &oy);
   CHECK(near(ox, 0.0f) && near(oy, 0.2f), "sat が無ければ張り付き中もテーブル");
 
   // 外周の引き伸ばし: ずれを引かない sat (lo=hi=mid=0) に、どの向きにも 0.8 までしか届かない reach を付ける
-  tdc::Tables rt;
-  CHECK(tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 1 0 0 0 0 0 0\nreach 0.8 0.8 0.8 0.8\n", rt, &err),
+  tcf::Tables rt;
+  CHECK(tcf::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 1 0 0 0 0 0 0\nreach 0.8 0.8 0.8 0.8\n", rt, &err),
         "reach 行を parse できる");
-  tdc::correct_xy(rt.left, 1.0f, 0.0f, 0.8f, &ox, &oy);
+  tcf::correct_xy(rt.left, 1.0f, 0.0f, 0.8f, &ox, &oy);
   CHECK(near(ox, 0.0f) && near(oy, 1.0f), "届く範囲いっぱいまで倒すと 1.0 になる");
-  tdc::correct_xy(rt.left, 1.0f, 0.0f, 0.4f, &ox, &oy);
+  tcf::correct_xy(rt.left, 1.0f, 0.0f, 0.4f, &ox, &oy);
   CHECK(near(oy, 0.4f), "倒し具合 0.5 までは変えない(細かい操作の感度を保つ)");
-  tdc::correct_xy(rt.left, 1.0f, 0.0f, 0.65f, &ox, &oy);
+  tcf::correct_xy(rt.left, 1.0f, 0.0f, 0.65f, &ox, &oy);
   CHECK(near(oy, 0.75f), "0.5 から届く範囲までを 0.5〜1.0 に引き伸ばす");
-  tdc::correct_xy(rt.left, 0.5f, 0.0f, 0.8f, &ox, &oy);
+  tcf::correct_xy(rt.left, 0.5f, 0.0f, 0.8f, &ox, &oy);
   CHECK(near(oy, 0.8f), "張り付いていなければ引き伸ばさない");
 
   // 位置依存の追加のずれ (ring): 半径 0.5、4方向 (0°,90°,180°,270°)、bins=2 (t=0,1)。
@@ -76,64 +76,64 @@ int main(int argc, char** argv) {
   const char* ring_txt =
       "hand left\nbins 2\noff_x 0 0.2\noff_y 0 0\n"
       "ring 0.5 4\nring_x 0 0.1 0 0 0 -0.1 0 0\nring_y 0 0 0 0 0 0 0 0\n";
-  tdc::Tables gt;
-  CHECK(tdc::parse_tables(ring_txt, gt, &err) && gt.left.ring.valid(2), "ring 行を parse できる");
+  tcf::Tables gt;
+  CHECK(tcf::parse_tables(ring_txt, gt, &err) && gt.left.ring.valid(2), "ring 行を parse できる");
   // 追加のずれはテーブルで引いたあとの位置 p (= 生 - テーブル) で引くので、入力は「テーブル分 + p」で書く
-  tdc::correct_xy(gt.left, 1.0f, 0.2f + 0.5f, 0.0f, &ox, &oy);
+  tcf::correct_xy(gt.left, 1.0f, 0.2f + 0.5f, 0.0f, &ox, &oy);
   CHECK(near(ox, 0.5f - 0.1f) && near(oy, 0.0f), "p が R ならその向きの追加のずれを引く");
-  tdc::correct_xy(gt.left, 1.0f, 0.2f - 0.5f, 0.0f, &ox, &oy);
+  tcf::correct_xy(gt.left, 1.0f, 0.2f - 0.5f, 0.0f, &ox, &oy);
   CHECK(near(ox, -0.5f + 0.1f), "反対向きは反対の追加のずれを引く");
-  tdc::correct_xy(gt.left, 1.0f, 0.2f + 0.25f, 0.0f, &ox, &oy);
+  tcf::correct_xy(gt.left, 1.0f, 0.2f + 0.25f, 0.0f, &ox, &oy);
   CHECK(near(ox, 0.25f - 0.05f), "R の半分なら追加のずれも半分(中心から線形)");
-  tdc::correct_xy(gt.left, 1.0f, 0.2f + 0.7f, 0.0f, &ox, &oy);
+  tcf::correct_xy(gt.left, 1.0f, 0.2f + 0.7f, 0.0f, &ox, &oy);
   CHECK(near(ox, 0.7f - 0.14f), "R より外も中心からの距離に比例");
-  tdc::correct_xy(gt.left, 1.0f, 0.2f + 1.0f, 0.0f, &ox, &oy);
+  tcf::correct_xy(gt.left, 1.0f, 0.2f + 1.0f, 0.0f, &ox, &oy);
   CHECK(near(ox, 1.0f - 0.2f), "半径 1 を超えた分は伸ばさない(生の値が頭打ちしているので)");
-  tdc::correct_xy(gt.left, 1.0f, 0.2f + 0.35355f, 0.35355f, &ox, &oy);
+  tcf::correct_xy(gt.left, 1.0f, 0.2f + 0.35355f, 0.35355f, &ox, &oy);
   CHECK(near(ox, 0.35355f - 0.05f) && near(oy, 0.35355f), "45° は 0° と 90° の間で補間");
-  tdc::correct_xy(gt.left, 0.5f, 0.1f + 0.5f, 0.0f, &ox, &oy);
+  tcf::correct_xy(gt.left, 0.5f, 0.1f + 0.5f, 0.0f, &ox, &oy);
   CHECK(near(ox, 0.5f - 0.05f), "トリガーの深さでも補間");
-  tdc::correct_xy(gt.left, 1.0f, 0.2f, 0.0f, &ox, &oy);
+  tcf::correct_xy(gt.left, 1.0f, 0.2f, 0.0f, &ox, &oy);
   CHECK(near(ox, 0.0f) && near(oy, 0.0f), "倒していなければ追加なし(テーブルだけ)");
-  tdc::correct_xy(gt.left, 0.0f, 0.5f, 0.0f, &ox, &oy);
+  tcf::correct_xy(gt.left, 0.0f, 0.5f, 0.0f, &ox, &oy);
   CHECK(near(ox, 0.5f), "トリガー 0 では追加なし");
 
   // 張り付き中は、デッドゾーンで戻した位置に対してトリガー 1.0 の追加分を引く
-  tdc::Tables gs;
-  CHECK(tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 0 1 0 0 0.2 0 0.1\n"
+  tcf::Tables gs;
+  CHECK(tcf::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 0 1 0 0 0.2 0 0.1\n"
                           "ring 0.5 4\nring_x 0 0.1 0 0 0 -0.1 0 0\nring_y 0 0 0 0 0 0 0 0\n", gs, &err),
         "sat と ring を一緒に parse できる");
-  tdc::correct_xy(gs.left, 1.0f, 0.0f, 0.15f, &ox, &oy);
+  tcf::correct_xy(gs.left, 1.0f, 0.0f, 0.15f, &ox, &oy);
   CHECK(near(ox, 0.0f) && near(oy, 0.0f), "中心で握り込んだだけのずれを、倒したと取り違えない");
-  tdc::correct_xy(gs.left, 1.0f, 0.5f, 0.15f, &ox, &oy);
+  tcf::correct_xy(gs.left, 1.0f, 0.5f, 0.15f, &ox, &oy);
   CHECK(near(ox, 0.4f) && near(oy, 0.0f), "握り込みを戻したあとの位置 (0.5,0) で ring を引く");
 
-  tdc::Tables bad;
-  CHECK(tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nfuture_key 1 2 3\n", bad, &err) && bad.left.valid(),
+  tcf::Tables bad;
+  CHECK(tcf::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nfuture_key 1 2 3\n", bad, &err) && bad.left.valid(),
         "未知のキーは読み飛ばす(新しい fit.py の出力を古いドライバーが捨てないように)");
-  CHECK(!tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0.5 4\nring_x 0 0\nring_y 0 0\n", bad, &err),
+  CHECK(!tcf::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0.5 4\nring_x 0 0\nring_y 0 0\n", bad, &err),
         "ring の要素数が 方向数×bins と違うと失敗");
-  CHECK(!tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0.5 4\n", bad, &err), "ring_x/ring_y が無いと失敗");
-  CHECK(!tdc::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0 4\n", bad, &err), "ring の半径 0 は失敗");
-  CHECK(!tdc::parse_tables("hand left\nbins 3\noff_x 0 1\n", bad, &err), "要素数が合わないと失敗");
-  CHECK(!tdc::parse_tables("hand up\n", bad, &err), "不正な hand は失敗");
-  CHECK(!tdc::parse_tables("hand left\nsat 1 0 0 0.1\n", bad, &err), "sat の値が足りないと失敗");
-  CHECK(!tdc::parse_tables("hand left\nsat 1 0 0 0.2 0.1 0\n", bad, &err), "sat の lo > hi は失敗");
+  CHECK(!tcf::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0.5 4\n", bad, &err), "ring_x/ring_y が無いと失敗");
+  CHECK(!tcf::parse_tables("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0 4\n", bad, &err), "ring の半径 0 は失敗");
+  CHECK(!tcf::parse_tables("hand left\nbins 3\noff_x 0 1\n", bad, &err), "要素数が合わないと失敗");
+  CHECK(!tcf::parse_tables("hand up\n", bad, &err), "不正な hand は失敗");
+  CHECK(!tcf::parse_tables("hand left\nsat 1 0 0 0.1\n", bad, &err), "sat の値が足りないと失敗");
+  CHECK(!tcf::parse_tables("hand left\nsat 1 0 0 0.2 0.1 0\n", bad, &err), "sat の lo > hi は失敗");
 
   if (argc > 1) {  // fit.py の出力を読んで、合成データの真値で検証する
     std::ifstream f(argv[1]);
     std::stringstream ss;
     ss << f.rdbuf();
-    tdc::Tables ft;
-    CHECK(tdc::parse_tables(ss.str(), ft, &err), "fit.py の出力を parse できる");
+    tcf::Tables ft;
+    CHECK(tcf::parse_tables(ss.str(), ft, &err), "fit.py の出力を parse できる");
     CHECK(ft.left.valid(), "left テーブルが有効");
     // gen_synth.py の真値: off_x = 0.10 t^2, off_y = -0.06 t
     float worst = 0;
     for (int i = 0; i <= 20; ++i) {
       const float tr = i / 20.0f;
       const float ex = 0.10f * tr * tr, ey = -0.06f * tr;
-      worst = std::fmax(worst, std::fabs(tdc::lookup(ft.left.off_x, tr) - ex));
-      worst = std::fmax(worst, std::fabs(tdc::lookup(ft.left.off_y, tr) - ey));
+      worst = std::fmax(worst, std::fabs(tcf::lookup(ft.left.off_x, tr) - ex));
+      worst = std::fmax(worst, std::fabs(tcf::lookup(ft.left.off_y, tr) - ey));
     }
     std::printf("fit 誤差 (真値との最大差) = %.4f\n", worst);
     CHECK(worst < 0.01f, "fit のずれ量が真値に 0.01 以内で一致");
@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i <= 10; ++i) {
       const float s = 0.05f * i / 10.0f;
       float cx, cy;
-      tdc::correct_xy(ft.left, 1.0f, 0.004f + 0.10f + 0.6f * s, -0.003f - 0.06f + 0.8f * s, &cx, &cy);
+      tcf::correct_xy(ft.left, 1.0f, 0.004f + 0.10f + 0.6f * s, -0.003f - 0.06f + 0.8f * s, &cx, &cy);
       sw = std::fmax(sw, std::hypot(cx - 0.004f, cy + 0.003f));
     }
     std::printf("握り込み補正後の残り (最大) = %.4f\n", sw);
@@ -158,10 +158,10 @@ int main(int argc, char** argv) {
           const float m = 1 + px;
           const float rx = 0.004f + px + 0.10f * tr * tr * m, ry = -0.003f + py - 0.06f * tr * m;
           float cx, cy;
-          tdc::correct_xy(ft.left, tr, rx, ry, &cx, &cy);
+          tcf::correct_xy(ft.left, tr, rx, ry, &cx, &cy);
           pw = std::fmax(pw, std::hypot(cx - 0.004f - px, cy + 0.003f - py));
-          pw_table = std::fmax(pw_table, std::hypot(rx - tdc::lookup(ft.left.off_x, tr) - 0.004f - px,
-                                                    ry - tdc::lookup(ft.left.off_y, tr) + 0.003f - py));
+          pw_table = std::fmax(pw_table, std::hypot(rx - tcf::lookup(ft.left.off_x, tr) - 0.004f - px,
+                                                    ry - tcf::lookup(ft.left.off_y, tr) + 0.003f - py));
         }
       }
     }
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         const float rr = std::hypot(rx, ry);
         if (rr > 1) rx /= rr, ry /= rr;  // SteamVR と同じく半径1で頭打ち
         float cx, cy;
-        tdc::correct_xy(ft.left, 1.0f, rx, ry, &cx, &cy);
+        tcf::correct_xy(ft.left, 1.0f, rx, ry, &cx, &cy);
         rim = std::fmin(rim, std::hypot(cx, cy));
       }
     }

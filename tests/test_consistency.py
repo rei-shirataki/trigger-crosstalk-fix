@@ -3,7 +3,7 @@
 
 - fit.py の SAT / SAT_BLEND / RIM_START と compensate.hpp の kSatTrigger / kSatBlend / kRimStart
   (ずれると、適用時に見せる補正後の値とドライバーが実際にかける補正が食い違う)
-- tdc_common.py の RAW_* と hook.hpp の RawShared の名前・識別子・並び
+- tcf_common.py の RAW_* と hook.hpp の RawShared の名前・識別子・並び
   (ずれると、設定画面が補正前の値を読めないか、別の値として読む)
 """
 import re
@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import fit  # noqa: E402
-import tdc_common as tc  # noqa: E402
+import tcf_common as tc  # noqa: E402
 
 fails = 0
 

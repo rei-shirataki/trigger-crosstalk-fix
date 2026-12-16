@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TriggerDriftComp — Quest 3 スティックドリフト補正ツール</title>
+<title>TriggerCrosstalkFix — Quest 3 トリガー干渉補正ツール</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
@@ -988,11 +988,11 @@
   <!-- Top Application Bar -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="wordmark" aria-label="TriggerDriftComp">
+      <div class="wordmark" aria-label="TriggerCrosstalkFix">
         <svg viewBox="0 0 8 18" fill="none" aria-hidden="true">
           <path d="M6.5 2H2.5V16H6.5" stroke="#6b21e8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-        <span>TriggerDriftComp</span>
+        <span>TriggerCrosstalkFix</span>
         <svg viewBox="0 0 8 18" fill="none" aria-hidden="true">
           <path d="M1.5 2H5.5V16H1.5" stroke="#ec4899" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
@@ -1837,6 +1837,7 @@
     if (mode === 'ask') {
       drvTitle.textContent = 'ドライバーを登録します';
       drvBody.textContent = 'スティックの補正に使うドライバーを SteamVR に登録します。登録は最初の1回だけです。'
+        + (d.legacy && d.legacy.length ? ' 旧版(TriggerDriftComp)のドライバーが登録されているので、二重に補正しないよう、その登録は外します。' : '')
         + (d.steamvr_running ? ' 登録したあと、起動中の SteamVR を一度終了して起動し直してください。' : '');
       if (!d.paths_file) {
         drvBody.textContent = 'SteamVR をまだ一度も起動していないようです。先に SteamVR を起動してから、もう一度このウィンドウを開いてください。';

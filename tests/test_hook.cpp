@@ -88,19 +88,19 @@ static Pad make_pad(vr::IVRDriverInput* in, uint64_t container) {
 }
 
 int main() {
-  auto& hook = tdc_hook::Hook::instance();
+  auto& hook = tcf_hook::Hook::instance();
   FakeInput fake;
   vr::IVRDriverInput* in = &fake;
 
-  tdc_hook::Env env;
+  tcf_hook::Env env;
   env.role_of = [](uint64_t c) { return c == 100 ? 1 : (c == 200 ? 2 : 0); };
   int logs = 0;
   env.log = [&](const std::string& s) { ++logs; std::printf("   log: %s\n", s.c_str()); };
 
   // 左だけテーブルあり: トリガー0→1 で x が 0→0.2 ずれる
-  tdc::Tables t;
+  tcf::Tables t;
   std::string err;
-  tdc::parse_tables("hand left\nbins 2\noff_x 0 0.2\noff_y 0 -0.1\n", t, &err);
+  tcf::parse_tables("hand left\nbins 2\noff_x 0 0.2\noff_y 0 -0.1\n", t, &err);
 
   CHECK(hook.install(in, env), "フックを差し込める");
   CHECK(!hook.install(in, env), "二重 install は拒否");
@@ -155,8 +155,8 @@ int main() {
   CHECK(near(fake.last[L.jx], 0.3f), "補正オンに戻すと効く");
 
   // 張り付き時のデッドゾーン: x と y を合わせて見る。向き (0.6,0.8)、範囲 0.02〜0.10
-  tdc::Tables ts;
-  tdc::parse_tables("hand left\nbins 2\noff_x 0 0.2\noff_y 0 -0.1\nsat 0.6 0.8 0 0.02 0.10 0\n", ts, &err);
+  tcf::Tables ts;
+  tcf::parse_tables("hand left\nbins 2\noff_x 0 0.2\noff_y 0 -0.1\nsat 0.6 0.8 0 0.02 0.10 0\n", ts, &err);
   hook.set_tables(ts);
   in->UpdateScalarComponent(L.trig, 1.0f, 0);
   // x を送った時点では y がまだ前の値だが、y が届いたときに x も送り直されるので1フレームで揃う
@@ -169,16 +169,16 @@ int main() {
 #ifdef _WIN32
   {
     // 設定画面が読む共有メモリに、補正前の値が出ている
-    HANDLE hm = OpenFileMappingW(FILE_MAP_READ, FALSE, tdc_hook::kRawShmName);
+    HANDLE hm = OpenFileMappingW(FILE_MAP_READ, FALSE, tcf_hook::kRawShmName);
     CHECK(hm != nullptr, "共有メモリを開ける");
     if (hm) {
-      auto* sh = static_cast<const tdc_hook::RawShared*>(MapViewOfFile(hm, FILE_MAP_READ, 0, 0, sizeof(tdc_hook::RawShared)));
-      CHECK(sh && sh->magic == tdc_hook::kRawMagic, "共有メモリの目印が合う");
+      auto* sh = static_cast<const tcf_hook::RawShared*>(MapViewOfFile(hm, FILE_MAP_READ, 0, 0, sizeof(tcf_hook::RawShared)));
+      CHECK(sh && sh->magic == tcf_hook::kRawMagic, "共有メモリの目印が合う");
       if (sh) {
         CHECK(near(sh->hand[0].raw_x, 0.6f * 0.07f) && near(sh->hand[0].raw_y, 0.8f * 0.07f + 0.5f) &&
                   near(sh->hand[0].trigger, 1.0f),
               "共有メモリには補正前の値とトリガーが出る");
-        CHECK(sh->version == tdc_hook::kRawVersion && sh->hand[0].seq != 0 && sh->hand[0].seq % 2 == 0,
+        CHECK(sh->version == tcf_hook::kRawVersion && sh->hand[0].seq != 0 && sh->hand[0].seq % 2 == 0,
               "共有メモリは seqlock: 書き終わると seq は 0 でない偶数");
         UnmapViewOfFile(sh);
       }
@@ -220,13 +220,13 @@ int main() {
   CHECK(s.corrected >= 4, "補正した回数が数えられている");
 
   // 補正が効いていない疑いの判定
-  CHECK(tdc_hook::Hook::diagnose(s).empty(), "スティックを捕まえて動いているときは警告しない");
-  tdc_hook::Stats none{};
-  CHECK(!tdc_hook::Hook::diagnose(none).empty(), "フックが一度も呼ばれなければ警告する");
-  tdc_hook::Stats late{};
+  CHECK(tcf_hook::Hook::diagnose(s).empty(), "スティックを捕まえて動いているときは警告しない");
+  tcf_hook::Stats none{};
+  CHECK(!tcf_hook::Hook::diagnose(none).empty(), "フックが一度も呼ばれなければ警告する");
+  tcf_hook::Stats late{};
   late.creates = 0;
   late.updates = 500;  // フックより前に作られた部品の更新だけが届いている
-  CHECK(!tdc_hook::Hook::diagnose(late).empty(), "更新は届くがスティックを1つも捕まえていなければ警告する");
+  CHECK(!tcf_hook::Hook::diagnose(late).empty(), "更新は届くがスティックを1つも捕まえていなければ警告する");
 
   hook.uninstall();
   in->UpdateScalarComponent(L.jx, 0.5f, 0);

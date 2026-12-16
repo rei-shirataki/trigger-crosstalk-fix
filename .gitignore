@@ -1,7 +1,7 @@
 # ビルド成果物(CMake / PyInstaller)
 build/
 dist/
-TriggerDriftComp/
+TriggerCrosstalkFix/
 *.spec
 
 # Python

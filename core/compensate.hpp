@@ -1,4 +1,4 @@
-// triggerdriftcomp: トリガー深さに応じたスティック補正のコア(ヘッダのみ・依存なし)
+// triggercrosstalkfix: トリガー深さに応じたスティック補正のコア(ヘッダのみ・依存なし)
 //
 // テーブル形式 (table.txt):
 //   # コメント
@@ -50,7 +50,7 @@
 #include <string>
 #include <vector>
 
-namespace tdc {
+namespace tcf {
 
 // トリガーがこの値以上なら張り付きとみなす。Quest のトリガーは 1/255 刻みで、引き切ると 1.0 ちょうどになる
 constexpr float kSatTrigger = 0.9995f;
@@ -265,4 +265,4 @@ inline bool parse_tables(const std::string& text, Tables& out, std::string* err 
   return true;
 }
 
-}  // namespace tdc
+}  // namespace tcf
