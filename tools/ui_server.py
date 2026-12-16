@@ -861,6 +861,12 @@ def main():
         sys.stdout = sys.stdout or log
         sys.stderr = sys.stderr or log
         print(f"---- {time.strftime('%Y-%m-%d %H:%M:%S')} 起動")
+    # 出力先の文字コードで表せない文字があっても落ちないようにする(文字コードは変えない)。
+    # 標準出力をリダイレクトすると、日本語以外の Windows では cp1252 になり、日本語の print で
+    # UnicodeEncodeError になってサーバーごと終了していた(-I で起動すると PYTHONIOENCODING も効かない)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     if resume_enabled(CFG):  # 前回、録画中に終了して補正が止まったままになっていた
         print("前回の録画中に止めた補正をオンに戻しました")
