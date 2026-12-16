@@ -1,5 +1,7 @@
 # TriggerDriftComp
 
+[![WARN-LLM GENERATED](https://img.shields.io/badge/WARN-LLM%20GENERATED-FF6347)](https://github.com/40ants/ai-badges)
+
 Quest 3 コントローラーのスティックを TMR に交換したとき、トリガーを引くたびにマグネットの影響でスティックが動いてしまう問題を、
 **トリガーの深さに応じて SteamVR に入る入力値を引き算する**ことで補正するツールです(PC VR 専用)。
 
