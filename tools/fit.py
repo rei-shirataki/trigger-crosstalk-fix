@@ -41,8 +41,11 @@ TILT_MIN_BOTH = TILT_SECTORS // 2
 # 手順4 hold(途中まで倒して止めたまま、トリガーを引いて戻す)
 HOLD_REST = 0.03     # これ未満はトリガーを離している
 HOLD_ANCHOR = 10     # 往復の前後で、本当の位置を決めるのに使うサンプル数
-HOLD_MOVE = 0.03     # 往復の前後で位置がこれ以上違えば、トリガーにつられて動いたとみなして捨てる
-# これより中心に近いと、追加のずれを端の量に伸ばすとき(1/R 倍)に、本当の位置の誤差(HOLD_MOVE の半分まで)も伸びる
+# 往復の前後で位置がこれ以上違えば、トリガーにつられて動いたとみなして捨てる。
+# 往復の間の本当の位置は前後の位置から時間で直線に補間するので、親指がゆっくり滑った分は誤差にならない。
+# 残る誤差は直線から外れた動きの分だけなので、人の指で守れる幅にしてある
+HOLD_MOVE = 0.06
+# これより中心に近いと、追加のずれを端の量に伸ばすとき(1/R 倍)に、本当の位置の誤差も伸びる
 HOLD_R_MIN = 0.4
 HOLD_R_MAX = 0.9     # これより外は、ずれで頭打ちする
 RING_DIRS = 8        # table.txt に書く方向の数
@@ -376,7 +379,9 @@ def segment_hold(a, reasons=None):
     """hold の記録 a (N,3) を、トリガーの1往復ごとの区間に分ける。
     区間の直前・直後のトリガーを離していたときの位置が、その区間の本当の位置。
     reasons に dict を渡すと、捨てた理由ごとの回数を足し込む(キーは HOLD_DROP_REASONS)。
-    戻り値: (使える区間のリスト [{"p": (x,y), "s": (M,3)}], 捨てた区間の数)"""
+    戻り値: (使える区間のリスト [{"p": (x,y), "s": (M,3), "pt": (M,2)}], 捨てた区間の数)。
+    p は前後の位置の中点(向きと倒し具合を決めるのに使う)。pt は s の各サンプルでの本当の位置で、
+    前後の位置を時間で直線に補間したもの(往復の間に親指がゆっくり滑っても、その分をずれと取り違えない)"""
     def drop(why):
         nonlocal dropped
         dropped += 1
@@ -401,6 +406,7 @@ def segment_hold(a, reasons=None):
         # 固定の幅で前後を取ると、離していた区間が短いときに前後の往復(押している最中)のサンプルが混ざる
         before, after = a[max(prev_end, i - HOLD_ANCHOR):i], a[j:min(k, j + HOLD_ANCHOR)]
         run = a[i:j]
+        i_run = i
         prev_end = j
         i = j
         # 録画の始めや終わりで切れた往復、トリガーを引ききっていない往復は使わない
@@ -422,12 +428,26 @@ def segment_hold(a, reasons=None):
             drop("near" if r < HOLD_R_MIN else "far")
             continue
         # 張り付き(握り込み)中と、ずれで端に頭打ちしたサンプルは使わない。頭打ちした分はずれが小さく見えるため
-        use = run[(run[:, 0] < SAT) & ~is_clipped(run)]
+        keep = (run[:, 0] < SAT) & ~is_clipped(run)
+        use = run[keep]
         if len(use) < len(run) // 2:
             drop("clipped")  # 半分以上が頭打ち。この向きは倒しすぎ
             continue
-        segs.append({"p": (float(p[0]), float(p[1])), "s": use})
+        # 前後の位置は、それぞれ前後の区間の真ん中の時点の位置とみなす。サンプルは一定の間隔なので番号を時間に使う
+        idx = np.arange(i_run, j)[keep]
+        tb = i_run - (len(before) + 1) / 2
+        ta = j + (len(after) - 1) / 2
+        f = np.clip((idx - tb) / (ta - tb), 0.0, 1.0)[:, None]
+        pt = pb + (pa - pb) * f
+        segs.append({"p": (float(p[0]), float(p[1])), "s": use, "pt": pt})
     return segs, dropped
+
+
+def seg_truth(s):
+    """区間の各サンプルでの本当の位置 (M,2)。pt が無い区間(古い形)は中点で代える"""
+    if "pt" in s:
+        return np.asarray(s["pt"], dtype=float)
+    return np.tile(np.asarray(s["p"], dtype=float), (len(s["s"]), 1))
 
 
 def ring_offset(ring, t, px, py):
@@ -474,7 +494,8 @@ def fit_ring(segs, ox, oy, dirs=RING_DIRS):
         qx = a[:, 1] - np.interp(a[:, 0], centers, ox)
         qy = a[:, 2] - np.interp(a[:, 0], centers, oy)
         w = np.maximum(np.minimum(np.hypot(qx, qy), 1.0) / R, 1e-3)
-        ex, ey = (qx - s["p"][0]) / w, (qy - s["p"][1]) / w
+        pt = seg_truth(s)
+        ex, ey = (qx - pt[:, 0]) / w, (qy - pt[:, 1]) / w
         cx, cy = np.full(bins, np.nan), np.full(bins, np.nan)
         for b, c in enumerate(centers):
             m = np.abs(a[:, 0] - c) <= half
@@ -527,8 +548,9 @@ def ring_residual(segs, ox, oy, ring):
         qx = a[:, 1] - np.interp(a[:, 0], centers, ox)
         qy = a[:, 2] - np.interp(a[:, 0], centers, oy)
         ex, ey = ring_offset(ring, a[:, 0], qx, qy)
-        before = max(before, float(np.hypot(qx - s["p"][0], qy - s["p"][1]).max()))
-        after = max(after, float(np.hypot(qx - ex - s["p"][0], qy - ey - s["p"][1]).max()))
+        pt = seg_truth(s)
+        before = max(before, float(np.hypot(qx - pt[:, 0], qy - pt[:, 1]).max()))
+        after = max(after, float(np.hypot(qx - ex - pt[:, 0], qy - ey - pt[:, 1]).max()))
     return before, after
 
 

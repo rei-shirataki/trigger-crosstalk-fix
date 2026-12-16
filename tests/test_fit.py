@@ -114,17 +114,20 @@ check(fit.tilt_check(circle(0.0, 1.0, none)[:20], circle(TRIG, 1.0, additive), (
 
 
 # ---------- 手順4 hold と ring ----------
-def hold_rec(angles_deg, drift_fn, radius=0.5, move=None):
-    """各向きに radius だけ倒して止め、トリガーを1往復させた記録。move: その番号の往復の後で位置を少し動かす"""
+def hold_rec(angles_deg, drift_fn, radius=0.5, move=None, slide=0.0):
+    """各向きに radius だけ倒して止め、トリガーを1往復させた記録。
+    move: その番号の往復の途中で位置を急に動かす。slide: どの往復でも、引いている間に親指がこの量だけゆっくり滑る"""
     rows = []
     for k, deg in enumerate(angles_deg):
         a = math.radians(deg)
         px, py = radius * math.cos(a), radius * math.sin(a)
         for i in range(30 + 200 + 30):
             if move == k and i >= 130:
-                px2, py2 = px + 0.06, py  # 引いている途中でトリガーにつられて親指が動き、そのまま戻らなかった
+                px2, py2 = px + 0.1, py  # 引いている途中でトリガーにつられて親指が動き、そのまま戻らなかった
             else:
-                px2, py2 = px, py
+                # 接線の向きに一定の速さで滑る(引く前は滑る前、離したあとは滑り終わった位置で止まっている)
+                g = slide * min(max((i - 30) / 199, 0.0), 1.0)
+                px2, py2 = px - g * math.sin(a), py + g * math.cos(a)
             u = (i - 30) / 199
             tr = 0.0 if i < 30 or i >= 230 else 0.5 - 0.5 * math.cos(2 * math.pi * u)
             dx, dy = drift_fn(tr, px2, py2)
@@ -148,6 +151,43 @@ segs, dropped = fit.segment_hold(hold_rec(EIGHT, lin_drift, move=3))
 check(len(segs) == 7 and dropped == 1, "往復の前後で位置が動いた往復は捨てる")
 segs, dropped = fit.segment_hold(hold_rec(EIGHT, lin_drift, radius=0.1))
 check(len(segs) == 0 and dropped == 8, "ほとんど倒していない往復は捨てる")
+
+# 往復の間に親指がゆっくり滑っても(前後の差 0.05)、前後の位置から補間するので使えて、ずれと取り違えない
+segs, dropped = fit.segment_hold(hold_rec(EIGHT, lin_drift, slide=0.05))
+check(len(segs) == 8 and dropped == 0, f"ゆっくり滑った往復も使う ({len(segs)} 使えた / {dropped} 捨てた)")
+ring_s, note_s = fit.fit_ring(segs, ox, oy)
+b_s, a_s = fit.ring_residual(segs, ox, oy, ring_s)
+check(ring_s is not None and a_s < 0.01, f"滑った往復からでも位置依存を消せる: {b_s:.4f} → {a_s:.4f} ({note_s})")
+
+
+# 補間しない(中点だけを本当の位置にする)と、滑った分がずれに混ざる。
+# ゆっくり引いて素早く離す往復だと、同じトリガー深さのサンプルが引いている途中のものに偏るので、はっきり差が出る
+def slow_pull_rec(angles_deg, drift_fn, radius=0.5, slide=0.0):
+    rows = []
+    for deg in angles_deg:
+        a = math.radians(deg)
+        px, py = radius * math.cos(a), radius * math.sin(a)
+        for i in range(30 + 200 + 30):
+            u = min(max((i - 30) / 199, 0.0), 1.0)
+            tr = 0.0 if i < 30 or i >= 230 else (u / 0.9 if u < 0.9 else (1 - u) / 0.1) * 0.95
+            g = slide * u
+            x, y = px - g * math.sin(a), py + g * math.cos(a)
+            dx, dy = drift_fn(tr, x, y)
+            rows.append((tr, x + dx, y + dy))
+    return np.array(rows)
+
+
+def ring_gap(r1, r2):
+    return float(np.hypot(np.subtract(r1["x"], r2["x"]), np.subtract(r1["y"], r2["y"])).max())
+
+
+ref, _ = fit.fit_ring(fit.segment_hold(slow_pull_rec(EIGHT, lin_drift))[0], ox, oy)
+segs, dropped = fit.segment_hold(slow_pull_rec(EIGHT, lin_drift, slide=0.05))
+interp, _ = fit.fit_ring(segs, ox, oy)
+mid, _ = fit.fit_ring([{"p": sg["p"], "s": sg["s"]} for sg in segs], ox, oy)
+# 補間しても少し差が残るのは、滑ったぶん測った向きと倒し具合が変わっていて、本当に違う位置のずれを測っているため
+check(len(segs) == 8 and ring_gap(interp, ref) < 0.01 and ring_gap(mid, ref) > 3 * ring_gap(interp, ref),
+      f"滑った分は補間で取り除ける(滑らない記録との差: 補間 {ring_gap(interp, ref):.4f} / 中点だけ {ring_gap(mid, ref):.4f})")
 
 # 捨てた理由を分けて数える(画面に「何を直せば通るか」を出すため)
 reasons = {}
