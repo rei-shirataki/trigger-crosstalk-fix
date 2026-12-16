@@ -190,3 +190,29 @@ jobs:
         with:
           name: TriggerCrosstalkFix
           path: TriggerCrosstalkFix
+
+  # v* のタグのときだけ、上で作った配布フォルダを zip にして GitHub Release に載せる。
+  # 書き込み権限はこのジョブだけに付ける。タグに "-" があれば(v0.1.0-alpha.1 など)Pre-release にする
+  release:
+    needs: [windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: zip にして Release を作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          gh run download "$RUN_ID" --name TriggerCrosstalkFix --dir pkg/TriggerCrosstalkFix
+          zip="TriggerCrosstalkFix-$TAG.zip"
+          (cd pkg && zip -r "../$zip" TriggerCrosstalkFix)
+          sha256sum "$zip" > "$zip.sha256"
+          flags=()
+          case "$TAG" in *-*) flags+=(--prerelease --latest=false) ;; esac
+          gh release create "$TAG" "$zip" "$zip.sha256" --verify-tag --title "$TAG" --generate-notes "${flags[@]}"
