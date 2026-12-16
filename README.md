@@ -40,6 +40,7 @@ Quest 3 コントローラーのスティックを TMR に交換したとき、�
 | `core/compensate.hpp` | テーブルの読み込みと補間(依存なし) | ドライバーに組み込み |
 
 設定フォルダ `%LOCALAPPDATA%\TriggerCrosstalkFix\` に `samples.csv` `table.txt` `enabled.txt` を置きます。
+(`*.lock` は、設定画面・`measure.py`・`fit.py` が同時に書いて互いの結果を消さないためのロック用の空ファイルです。)
 ドライバーは `table.txt` と `enabled.txt` を約1秒ごとに読み直すので、**適用に SteamVR の再起動は要りません**。
 
 ## 使い方(Windows)
@@ -152,7 +153,8 @@ SteamVR のログ `C:\Program Files (x86)\Steam\logs\vrserver.txt` で `[Trigger
 g++ -std=c++17 -isystem <openvr/headers> -o test_hook tests/test_hook.cpp && ./test_hook      # フック本体
 g++ -std=c++17 -o test_compensate tests/test_compensate.cpp && ./test_compensate table.txt    # 補正コア
 python3 tests/gen_synth.py synth.csv && python3 tools/fit.py --csv synth.csv --out table.txt   # フィット
-python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り
+python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り、複数プロセスの同時保存
+python3 tests/test_ui_server.py                                                                # 録画の同時開始・中断と保存の競合、API の入力検証
 python3 tests/test_consistency.py                                                              # Python と C++ に二重に書いた定数・共有メモリの並びが揃っているか
 python3 tests/test_fit.py                                                                       # 位置依存の確認(端の頭打ちだけでは警告しないか)と、手順4から位置依存の補正を作れるか
 TCF_TEST_COMPENSATE=./test_compensate python3 tests/e2e_mock.py                                # 擬似コントローラーで 録画→適用→補正 を通す

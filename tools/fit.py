@@ -19,7 +19,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tcf_common import config_dir, replace_file  # noqa: E402
+from tcf_common import atomic_writer, config_dir, file_lock  # noqa: E402
 
 SAT = 0.9995       # これ以上は張り付き(compensate.hpp の kSatTrigger と同じ)
 SAT_MIN = 30       # 握り込みのデッドゾーンを作るのに要る張り付きサンプル数
@@ -532,10 +532,8 @@ def write_blocks(path, blocks):
     for hand in ("left", "right"):
         if hand in blocks:
             lines += blocks[hand]
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with atomic_writer(path) as f:  # ドライバーが書き途中を読まないよう、置き換えは一度に行う
         f.write("\n".join(lines) + "\n")
-    replace_file(tmp, path)  # ドライバーが書き途中を読まないよう、置き換えは一度に行う
 
 
 def apply_hand(csv_path, table_path, hand, bins=33, allow_ring=True):
@@ -543,9 +541,11 @@ def apply_hand(csv_path, table_path, hand, bins=33, allow_ring=True):
     allow_ring=False なら位置依存の分(ring 行)は書かない"""
     data = load(csv_path)
     ox, oy, d, tilt = process_hand(data, hand, bins, allow_ring)
-    blocks = read_existing(table_path)
-    blocks[hand] = fmt_block(hand, ox, oy, d["sat"], d["ring"])
-    write_blocks(table_path, blocks)
+    # 読んでから置き換えるまでをロックする。しないと、同時に保存した別のプロセスの反対の手を消す
+    with file_lock(table_path):
+        blocks = read_existing(table_path)
+        blocks[hand] = fmt_block(hand, ox, oy, d["sat"], d["ring"])
+        write_blocks(table_path, blocks)
     return ox, oy, d, tilt
 
 
@@ -566,7 +566,7 @@ def main():
     if not hands:
         sys.exit("samples.csv が空か、見つかりません")
 
-    blocks = read_existing(args.out)
+    blocks = {}  # 今回作った手だけ。書く直前に既存のファイルと合わせる
     for hand in hands:
         try:
             ox, oy, d, tilt = process_hand(data, hand, args.bins)
@@ -602,7 +602,11 @@ def main():
                 print(f"  倒した位置での残り  テーブルだけ max={hd['before']:.4f} → 位置依存の分も引くと max={hd['after']:.4f}")
         blocks[hand] = fmt_block(hand, ox, oy, d["sat"], d["ring"])
 
-    write_blocks(args.out, blocks)
+    # 読んでから置き換えるまでをロックする。フィットの最中に設定画面が保存した反対の手を消さないよう、既存の分は直前に読む
+    with file_lock(args.out):
+        merged = read_existing(args.out)
+        merged.update(blocks)
+        write_blocks(args.out, merged)
     print(f"{args.out} を書きました")
 
 

@@ -2,10 +2,12 @@
 
 import しただけでは何も書かない(設定フォルダは config_dir() を呼んだときに作る)。
 """
+import contextlib
 import csv
 import os
 import shutil
 import struct
+import tempfile
 import time
 from pathlib import Path
 
@@ -61,12 +63,77 @@ def replace_file(src, dst, tries=20):
             time.sleep(0.05)
 
 
+@contextlib.contextmanager
+def atomic_writer(path, newline=None):
+    """path と同じフォルダの、名前の重ならない一時ファイルに書かせてから置き換える。
+    ドライバーが書き途中を読まないようにするためと、別のプロセスと一時ファイルを取り合わないようにするため
+    (固定名の .tmp だと、同時に書いた2つのプロセスが互いの書き途中を置き換えうる)。
+    書いている途中で例外が出たら一時ファイルを消し、path は変えない"""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+            yield f
+        replace_file(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def write_text_atomic(path, text):
     """一時ファイルに書いてから置き換える。ドライバーが書き途中を読まないようにするため"""
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    replace_file(tmp, path)
+    with atomic_writer(path) as f:
+        f.write(text)
+
+
+LOCK_TIMEOUT = 30.0  # 別のプロセスが持っているロックをこれだけ待つ
+
+
+@contextlib.contextmanager
+def file_lock(path, timeout=LOCK_TIMEOUT):
+    """path の読み込みから置き換えまでを、別のプロセス(CLI・もう1つの設定画面)と取り合わないようにする。
+    path そのものではなく横に置いた path.lock をロックする(path は置き換えで別のファイルになるため)。
+    OS のロックなので、持ったまま落ちても OS が外す。同じプロセスの別スレッドどうしでも排他になる"""
+    lock_path = Path(str(path) + ".lock")
+    f = open(lock_path, "a+b")
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                _lock_fd(f.fileno())
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{lock_path} のロックを {timeout:.0f} 秒待っても取れません"
+                                       "(別の設定画面や measure.py / fit.py が使っています)")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock_fd(f.fileno())
+    finally:
+        f.close()
+
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock_fd(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # 取れなければ OSError
+
+    def _unlock_fd(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _lock_fd(fd):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 取れなければ OSError (BlockingIOError)
+
+    def _unlock_fd(fd):
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 # ---------- 記録 (samples.csv) ----------
@@ -82,25 +149,25 @@ def read_sample_rows(path):
 def write_sample_rows(path, rows):
     """見出しを付けて一時ファイルに書き、置き換える。
     直接 "w" で開くと、書いている途中で落ちたときに他の手・手順の記録まで消えるため"""
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", newline="") as f:
+    with atomic_writer(path, newline="") as f:
         w = csv.writer(f)
         w.writerow(CSV_HEADER)
         w.writerows(rows)
-    replace_file(tmp, path)
 
 
 def save_phase_rows(path, hand, phase, rows):
-    """同じ手・同じ手順の古い記録を rows で置き換える。rows は (hand, phase, time, trigger, x, y) の文字列の組"""
-    keep = [r for r in read_sample_rows(path) if not (r[0] == hand and r[1] == phase)]
-    write_sample_rows(path, keep + list(rows))
+    """同じ手・同じ手順の古い記録を rows で置き換える。rows は (hand, phase, time, trigger, x, y) の文字列の組。
+    読んでから置き換えるまでをロックする。しないと、同時に保存した別のプロセスの手・手順の記録を消す"""
+    with file_lock(path):
+        keep = [r for r in read_sample_rows(path) if not (r[0] == hand and r[1] == phase)]
+        write_sample_rows(path, keep + list(rows))
 
 
 def drop_hand_rows(path, hand):
     """その手の記録をすべて消す"""
-    if Path(path).exists():
-        write_sample_rows(path, [r for r in read_sample_rows(path) if r[0] != hand])
+    with file_lock(path):
+        if Path(path).exists():
+            write_sample_rows(path, [r for r in read_sample_rows(path) if r[0] != hand])
 
 
 # ---------- 補正のオン/オフ (enabled.txt) ----------

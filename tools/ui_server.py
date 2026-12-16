@@ -62,7 +62,10 @@ CFG = config_dir()
 CSV_PATH = CFG / "samples.csv"
 TABLE_PATH = CFG / "table.txt"
 ENABLED_PATH = CFG / "enabled.txt"
-LOCK = threading.Lock()  # samples.csv / table.txt / enabled.txt の更新をまとめる
+LOCK = threading.Lock()  # samples.csv / table.txt / enabled.txt の更新をまとめる(別プロセスとは tcf_common.file_lock)
+# 録画の開始(「録画中でなければ始める」の確認と STATE.recorder の差し替え)をまとめる。
+# ThreadingHTTPServer はリクエストごとにスレッドを作るので、まとめないと同時に2つ始まり、片方を見失う
+REC_LOCK = threading.Lock()
 
 
 # ---------- 設定ファイル ----------
@@ -431,7 +434,11 @@ class MockReader(Reader):
 
 # ---------- 録画 ----------
 class Recorder:
-    def __init__(self, reader, hand, phase, seconds):
+    """録画の状態は countdown → recording → validating → saving → done と進む。
+    中断(stop)は saving より前なら効き、保存しない。saving に入ったあとの中断は、保存を最後まで済ませる
+    (途中でやめると、置き換えの途中で止まったように見えるだけで得るものがない)"""
+
+    def __init__(self, reader, hand, phase, seconds, start=True):
         self.reader, self.hand, self.phase, self.seconds = reader, hand, phase, seconds
         self.recording = True
         self.counting_done = False
@@ -439,11 +446,27 @@ class Recorder:
         self.progress = 0.0
         self.samples = 0
         self.message = "準備中"
+        self.state = "countdown"
         self._stop = False
-        threading.Thread(target=self.run, daemon=True).start()
+        self._lock = threading.Lock()  # 中断と「保存に入る」をぶつけない
+        if start:
+            threading.Thread(target=self.run, daemon=True).start()
 
     def stop(self):
-        self._stop = True
+        """中断を頼む。保存より前で間に合えば True"""
+        with self._lock:
+            if self.state in ("saving", "done"):
+                return False
+            self._stop = True
+            return True
+
+    def _begin_save(self):
+        """中断されていなければ saving に進んで True。中断されていれば False"""
+        with self._lock:
+            if self._stop:
+                return False
+            self.state = "saving"
+            return True
 
     def run(self):
         paused = False
@@ -460,6 +483,7 @@ class Recorder:
                 self.message = f"あと{COUNTDOWN - (time.time() - t0):.0f}秒で開始: {guide}"
                 time.sleep(0.05)
             self.counting_done = True
+            self.state = "recording"
             rows = []
             t0 = time.time()
             while not self._stop:
@@ -482,17 +506,31 @@ class Recorder:
                 self.message = "中断しました"
                 return
             self.progress = 1.0
+            self.state = "validating"
             err = self.validate(rows)
             if err:
                 self.message = err
                 return
+            # 検証している間に中断されたかもしれないので、保存の直前にもう一度見る
+            if not self._begin_save():
+                self.message = "中断しました"
+                return
             self.save(rows)
             self.ok = True
             self.message = f"記録完了 {len(rows)} サンプル"
+        except Exception as e:  # 保存できなかった など。画面に理由を出す
+            self.message = f"記録に失敗しました: {e}"
         finally:
-            if paused:
-                resume_enabled(CFG)
-            self.recording = False
+            try:
+                if paused:
+                    resume_enabled(CFG)
+            except Exception as e:
+                # 戻せなくても recording は必ず下ろす(下ろさないと、以降の録画がずっと 409 になる)。
+                # 目印は残っているので、次に起動したときに戻す
+                self.message += f"(補正をオンに戻せませんでした: {e})"
+            finally:
+                self.state = "done"
+                self.recording = False
 
     def validate(self, rows):
         if len(rows) < 100:
@@ -589,22 +627,24 @@ def api_post(path, body):
         set_enabled(bool(body.get("enabled")))
         return {"enabled": get_enabled()}
     if path == "/api/record":
-        if STATE.recorder and STATE.recorder.recording:
-            return {"error": "すでに記録中です"}, 409
         hand, phase = body.get("hand"), body.get("phase")
         if hand not in HANDS or phase not in PHASES:
             return {"error": "hand / phase が不正です"}, 400
         seconds = float(body.get("seconds") or PHASES[phase][1])
         if not 2.0 <= seconds <= 120.0:
             return {"error": "seconds は 2〜120"}, 400
-        if not STATE.reader.get(hand)["connected"]:
-            return {"error": f"{'左' if hand == 'left' else '右'}手のコントローラーが見つかりません"}, 409
-        STATE.recorder = Recorder(STATE.reader, hand, phase, seconds)
+        with REC_LOCK:  # 確認から開始までを1つにする
+            if STATE.recorder and STATE.recorder.recording:
+                return {"error": "すでに記録中です"}, 409
+            if not STATE.reader.get(hand)["connected"]:
+                return {"error": f"{'左' if hand == 'left' else '右'}手のコントローラーが見つかりません"}, 409
+            STATE.recorder = Recorder(STATE.reader, hand, phase, seconds)
         return {"started": True}
     if path == "/api/record/stop":
-        if STATE.recorder:
-            STATE.recorder.stop()
-        return {"stopped": True}
+        with REC_LOCK:
+            r = STATE.recorder
+        stopped = bool(r and r.recording and r.stop())
+        return {"stopped": stopped}
     if path == "/api/apply":
         hand = body.get("hand")
         if hand not in HANDS:
@@ -793,10 +833,17 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        if STATE.recorder:
-            STATE.recorder.stop()
-        resume_enabled(CFG)  # 録画の途中で閉じられ、補正を止めたままのときに戻す
-        srv.shutdown()
+        # どれかが失敗しても残りは必ず行う(特にサーバーの停止)
+        try:
+            if STATE.recorder:
+                STATE.recorder.stop()
+        finally:
+            try:
+                resume_enabled(CFG)  # 録画の途中で閉じられ、補正を止めたままのときに戻す
+            except Exception as e:
+                print(f"補正をオンに戻せませんでした(次の起動時に戻します): {e}")
+            finally:
+                srv.shutdown()
 
 
 if __name__ == "__main__":
