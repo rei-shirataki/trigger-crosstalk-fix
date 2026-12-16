@@ -46,7 +46,7 @@ PHASES = {
     "pull": ("スティックを離して、トリガーをゆっくり引いて戻す。引き切ったら強弱をつけて握り込む", 24.0),
     "circle0": ("トリガーを離して、スティックを端まで倒して円を描く", 16.0),
     "circle1": ("トリガーを引いたまま、スティックを端まで倒して円を描く", 16.0),
-    "hold": ("(任意)スティックを途中まで倒して止めたまま、トリガーをゆっくり引いて戻す。向きを変えて8方向くらい繰り返す", 48.0),
+    "hold": ("(任意)スティックを途中まで倒して止めたまま、トリガーを最後までゆっくり引いて戻す。戻したら一呼吸おいて、向きを変えて8方向くらい繰り返す", 48.0),
 }
 STEP_ORDER = ["pull", "circle0", "circle1", "hold"]
 COUNTDOWN = 3.0
@@ -547,12 +547,14 @@ class Recorder:
             if why:
                 return f"{why}。もう一度記録してください"
         if self.phase == "hold":
-            segs, dropped = fit.segment_hold(np.array([(tr, x, y) for _, tr, x, y in rows]))
+            reasons = {}
+            segs, dropped = fit.segment_hold(np.array([(tr, x, y) for _, tr, x, y in rows]), reasons)
             # 向きの散らばりだけを見たいので、テーブルは 0 で試す
             ring, note = fit.fit_ring(segs, [0.0] * 33, [0.0] * 33)
             if ring is None:
-                moved = f"(スティックが動いた・倒し具合が範囲外などで使えなかった往復が {dropped} 回)" if dropped else ""
-                return f"{note}{moved}。もう一度記録してください"
+                # 理由ごとに分けて出す。まとめて出すと、何を直せば通るのか分からない
+                why = f"(使えなかった往復 {dropped} 回: {fit.hold_drop_summary(reasons)})" if dropped else ""
+                return f"{note}{why}。もう一度記録してください"
         return None
 
     @staticmethod

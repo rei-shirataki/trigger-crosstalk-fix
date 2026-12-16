@@ -74,7 +74,7 @@ sub("""            <span class="step-text">トリガーを引いたままステ�
 
           <button type="button" class="step-item" data-step="3">
             <span class="step-num">4</span>
-            <span class="step-text">(任意)スティックを途中まで倒して止めたまま、トリガーを引いて戻す。向きを変えて8方向くらい</span>
+            <span class="step-text">(任意)スティックを半分くらい倒して止めたまま、トリガーを最後まで引いて戻す。一呼吸おいて向きを変え、8方向くらい</span>
             <span class="step-state">未測定</span>
           </button>
 """)
@@ -89,6 +89,13 @@ sub('<span>SteamVR 接続中</span>', '<span id="vrBadgeText">SteamVR 接続中<
 sub("""      applyStatusText.textContent = 'テーブル適用済み';""",
     """      applyStatusText.textContent = (LIVE && !liveApplied[currentHand]) ? 'テーブル未適用' : 'テーブル適用済み';
       if (LIVE && !liveApplied[currentHand]) applyDot.style.background = '#9ca3af';""")
+
+# 5b2. 録画ボタンの横に長いメッセージ(手順4の失敗理由など)が出ても、ボタンを縮めない。
+# 縮むとボタンの文字が1〜2文字ずつ縦に折り返す。メッセージ側を折り返す
+sub("</style>", """
+  .btn-record { flex-shrink: 0; white-space: nowrap; }
+  .rec-meta { flex: 1; min-width: 0; }
+</style>""")
 
 # 5c. ドライバー登録のポップアップ。部品は既存のもの(.btn-primary / .btn-secondary / 色・角丸・影の変数)だけを使う
 DRV_CSS = r'''

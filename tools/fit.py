@@ -355,10 +355,34 @@ def tilt_check(c0, c1, base, ox, oy, sectors=TILT_SECTORS, zone=None, ring=None)
 
 # ---------- 位置依存の追加のずれ (ring)。手順4 hold の記録から作る ----------
 
-def segment_hold(a):
+# 往復を捨てた理由。画面に「何を直せばよいか」を出すのに使う(並び順は表示順)
+HOLD_DROP_REASONS = {
+    "cut": "録画の始め・終わりで切れた、または離していた時間が短すぎた",
+    "shallow": "トリガーを最後まで引けていなかった",
+    "moved": "引く前と後でスティックの位置が変わった",
+    "near": "スティックの倒し方が浅すぎた",
+    "far": "スティックを倒しすぎた",
+    "clipped": "ずれで端に頭打ちした(倒しすぎ)",
+}
+
+
+def hold_drop_summary(reasons):
+    """segment_hold の reasons を、理由ごとの回数の文にする。捨てた往復が無ければ空文字"""
+    parts = [f"{HOLD_DROP_REASONS[k]} {reasons[k]} 回" for k in HOLD_DROP_REASONS if reasons.get(k)]
+    return "、".join(parts)
+
+
+def segment_hold(a, reasons=None):
     """hold の記録 a (N,3) を、トリガーの1往復ごとの区間に分ける。
     区間の直前・直後のトリガーを離していたときの位置が、その区間の本当の位置。
+    reasons に dict を渡すと、捨てた理由ごとの回数を足し込む(キーは HOLD_DROP_REASONS)。
     戻り値: (使える区間のリスト [{"p": (x,y), "s": (M,3)}], 捨てた区間の数)"""
+    def drop(why):
+        nonlocal dropped
+        dropped += 1
+        if reasons is not None:
+            reasons[why] = reasons.get(why, 0) + 1
+
     trig = a[:, 0]
     rest = trig < HOLD_REST
     segs, dropped = [], 0
@@ -380,21 +404,27 @@ def segment_hold(a):
         prev_end = j
         i = j
         # 録画の始めや終わりで切れた往復、トリガーを引ききっていない往復は使わない
-        if len(before) < HOLD_ANCHOR // 2 or len(after) < HOLD_ANCHOR // 2 or run[:, 0].max() < 0.8:
-            dropped += 1
+        if len(before) < HOLD_ANCHOR // 2 or len(after) < HOLD_ANCHOR // 2:
+            drop("cut")
+            continue
+        if run[:, 0].max() < 0.8:
+            drop("shallow")
             continue
         pb = np.median(before[:, 1:3], axis=0)
         pa = np.median(after[:, 1:3], axis=0)
         p = (pb + pa) / 2
         r = float(np.hypot(*p))
         # トリガーにつられてスティックが動いた区間と、倒し具合が範囲外の区間は捨てる
-        if np.hypot(*(pb - pa)) > HOLD_MOVE or not (HOLD_R_MIN <= r <= HOLD_R_MAX):
-            dropped += 1
+        if np.hypot(*(pb - pa)) > HOLD_MOVE:
+            drop("moved")
+            continue
+        if not (HOLD_R_MIN <= r <= HOLD_R_MAX):
+            drop("near" if r < HOLD_R_MIN else "far")
             continue
         # 張り付き(握り込み)中と、ずれで端に頭打ちしたサンプルは使わない。頭打ちした分はずれが小さく見えるため
         use = run[(run[:, 0] < SAT) & ~is_clipped(run)]
         if len(use) < len(run) // 2:
-            dropped += 1  # 半分以上が頭打ち。この向きは倒しすぎ
+            drop("clipped")  # 半分以上が頭打ち。この向きは倒しすぎ
             continue
         segs.append({"p": (float(p[0]), float(p[1])), "s": use})
     return segs, dropped
@@ -513,8 +543,11 @@ def process_hand(data, hand, bins=33, allow_ring=True):
     d["ring"], d["hold"] = None, None
     h = data.get((hand, "hold"))
     if h is not None:
-        segs, dropped = segment_hold(h)
+        reasons = {}
+        segs, dropped = segment_hold(h, reasons)
         ring, note = fit_ring(segs, ox, oy)
+        if dropped:
+            note += f"(使えなかった往復: {hold_drop_summary(reasons)})"
         before, after = ring_residual(segs, ox, oy, ring) if ring else (None, None)
         d["hold"] = {"segments": len(segs), "dropped": dropped, "note": note, "ring": ring,
                      "before": before, "after": after, "skipped": False}

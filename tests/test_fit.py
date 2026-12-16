@@ -149,6 +149,26 @@ check(len(segs) == 7 and dropped == 1, "往復の前後で位置が動いた往�
 segs, dropped = fit.segment_hold(hold_rec(EIGHT, lin_drift, radius=0.1))
 check(len(segs) == 0 and dropped == 8, "ほとんど倒していない往復は捨てる")
 
+# 捨てた理由を分けて数える(画面に「何を直せば通るか」を出すため)
+reasons = {}
+fit.segment_hold(hold_rec(EIGHT, lin_drift, move=3), reasons)
+check(reasons == {"moved": 1}, f"前後で動いた往復は moved に数える: {reasons}")
+reasons = {}
+fit.segment_hold(hold_rec(EIGHT, lin_drift, radius=0.1), reasons)
+check(reasons == {"near": 8}, f"浅く倒した往復は near に数える: {reasons}")
+reasons = {}
+fit.segment_hold(hold_rec(EIGHT, lin_drift, radius=0.95), reasons)
+check(reasons.get("far") == 8, f"倒しすぎた往復は far に数える: {reasons}")
+shallow = hold_rec(EIGHT, lin_drift)
+shallow[:, 0] *= 0.7  # 最後まで引いていない
+reasons = {}
+segs, dropped = fit.segment_hold(shallow, reasons)
+check(dropped == 8 and reasons == {"shallow": 8}, f"引ききっていない往復は shallow に数える: {reasons}")
+summary = fit.hold_drop_summary({"shallow": 5, "moved": 9})
+check("最後まで引けて" in summary and "5 回" in summary and "位置が変わった" in summary and "9 回" in summary,
+      f"理由ごとの回数を文にする: {summary}")
+check(fit.hold_drop_summary({}) == "", "捨てた往復が無ければ空")
+
 ring, note = fit.fit_ring(fit.segment_hold(hold_rec(EIGHT, lin_drift))[0], ox, oy)
 before, after = fit.ring_residual(fit.segment_hold(hold_rec(EIGHT, lin_drift))[0], ox, oy, ring)
 check(ring is not None and after < 0.01 and after < before * 0.2,
@@ -301,8 +321,9 @@ def quick_release_rec(gap, pos=(0.5, 0.0)):
 segs, dropped = fit.segment_hold(quick_release_rec(fit.HOLD_ANCHOR // 2))
 check(len(segs) == 2 and dropped == 0 and all(abs(sg["p"][0] - 0.5) < 1e-6 and abs(sg["p"][1]) < 1e-6 for sg in segs),
       f"離していた区間が短くても、その区間だけから本当の位置を取る ({len(segs)} 使えた / {dropped} 捨てた)")
-segs, dropped = fit.segment_hold(quick_release_rec(fit.HOLD_ANCHOR // 2 - 1))
-check(len(segs) == 0 and dropped == 2, "離していた区間が短すぎる往復は捨てる")
+reasons = {}
+segs, dropped = fit.segment_hold(quick_release_rec(fit.HOLD_ANCHOR // 2 - 1), reasons)
+check(len(segs) == 0 and dropped == 2 and reasons == {"cut": 2}, f"離していた区間が短すぎる往復は捨てる: {reasons}")
 
 # 円の記録: 録画の合格条件と解析の条件が同じ
 c0 = circle(0.0, 0.9, none)
