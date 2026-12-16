@@ -909,6 +909,7 @@
   .drv-modal [hidden] { display: none; }
   .drv-modal .btn-primary:disabled { opacity: 0.5; cursor: default; }
   .steam-status { cursor: pointer; } /* 未登録なら登録、登録済みなら解除のポップアップを開く */
+  .btn-record { flex-shrink: 0; white-space: nowrap; } /* 「録画を停止」「ここまでで保存」を2行に折らない */
 
   /* テーマ: canvas の色(ライトの値は元のデザインと同じ) */
   :root {
@@ -1141,7 +1142,7 @@
 
           <button type="button" class="step-item" data-step="3">
             <span class="step-num">4</span>
-            <span class="step-text">(任意)スティックを倒して止めたまま、トリガーを引き切って握り込み、戻す。向きを変えて8方向くらい</span>
+            <span class="step-text">(任意)矢印の向きにスティックを端まで倒し、トリガーを1回引き切って離す。8方向、自動で次へ進む</span>
             <span class="step-state">未測定</span>
           </button>
         </div>
@@ -1392,6 +1393,55 @@
     ctx.beginPath();
     ctx.arc(kx, ky, 5.5, 0, Math.PI * 2);
     ctx.fill();
+
+    drawHoldGuide(ctx, cx, cy, radius);
+  }
+
+  // 手順4の案内。録画の状態 (window.tcfGuide) に、今の向きと測れた向きが入っている
+  function drawHoldGuide(ctx, cx, cy, radius) {
+    const g = window.tcfGuide;
+    if (!g) return;
+    const at = (deg, r) => [cx + Math.cos(deg * Math.PI / 180) * r, cy - Math.sin(deg * Math.PI / 180) * r];
+    // 測れた向き: 縁に印
+    ctx.fillStyle = '#2dd4bf';
+    for (const d of g.done) {
+      const [x, y] = at(d, radius);
+      ctx.beginPath();
+      ctx.arc(x, y, 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (g.target === null) return;
+    // 今の向き: 中心から縁へ太い矢印と、縁の当てる場所
+    const col = g.stage === 'pull' ? '#f43f5e' : '#3b82f6';
+    const [ex, ey] = at(g.target, radius * 0.92);
+    const [bx, by] = at(g.target, radius * 0.25);
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+    const a = -g.target * Math.PI / 180;
+    ctx.beginPath();
+    ctx.moveTo(ex + Math.cos(a) * 10, ey + Math.sin(a) * 10);
+    ctx.lineTo(ex + Math.cos(a + 2.4) * 16, ey + Math.sin(a + 2.4) * 16);
+    ctx.lineTo(ex + Math.cos(a - 2.4) * 16, ey + Math.sin(a - 2.4) * 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, a - 0.3, a + 0.3);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.lineCap = 'butt';
+    ctx.font = '700 13px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    const [tx, ty] = at(g.target + 180, radius * 0.5);  // 矢印と反対側に書いて重ねない
+    ctx.fillText(g.stage === 'pull' ? 'トリガーを引き切って離す' : `${g.index + 1}/${g.total} この向きの端へ`, tx, ty + 4);
+    ctx.textAlign = 'start';
   }
 
   function drawGraph() {
@@ -1771,7 +1821,11 @@
       try { s = await api('/api/record/status'); } catch (e) { return; }
       recProgressFill.style.width = Math.round(s.progress * 100) + '%';
       recMeta.textContent = s.message;
+      // 手順4: 矢印で向きを案内する。3方向以上測れたら、停止でそこまでを保存できる
+      window.tcfGuide = s.guide || null;
+      if (s.guide) recBtnLabel.textContent = s.guide.done.length >= 3 ? 'ここまでで保存' : '録画を停止';
       if (s.recording) return;
+      window.tcfGuide = null;
       clearInterval(recPoll);
       isRecording = false;
       btnRecord.classList.remove('recording');

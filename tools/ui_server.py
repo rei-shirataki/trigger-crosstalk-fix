@@ -46,10 +46,12 @@ PHASES = {
     "pull": ("スティックを離して、トリガーをゆっくり引いて戻す。引き切ったら強弱をつけて握り込む", 24.0),
     "circle0": ("トリガーを離して、スティックを端まで倒して円を描く", 16.0),
     "circle1": ("トリガーを引いたまま、スティックを端まで倒して円を描く", 16.0),
-    "hold": ("(任意)スティックを倒して止めたまま(端まで倒してもよい)、トリガーをゆっくり引き切って握り込み、戻す。向きを変えて8方向くらい繰り返す", 48.0),
+    # hold は画面の矢印で1方向ずつ案内し、8方向そろえば秒数を待たずに終わる。秒数は上限
+    "hold": ("(任意)画面の矢印の向きにスティックを端まで倒し、トリガーを1回引き切って離す。8方向", 120.0),
 }
 STEP_ORDER = ["pull", "circle0", "circle1", "hold"]
 COUNTDOWN = 3.0
+MIN_GUIDED = 3  # 手順4で、停止を押したときにそこまでを保存するのに要る向きの数(fit_ring が要る数)
 MOCK_POS_K = 0.8  # 擬似コントローラーの位置依存の強さ
 RATE = 90.0
 # pull でスティックに触れていたとみなす、静止時の中心からの距離と、その割合。
@@ -416,15 +418,19 @@ class MockReader(Reader):
                 elif phase == "circle1":
                     t, sx, sy = 1.0, 0.95 * math.cos(a), 0.95 * math.sin(a)
                 elif phase == "hold":
-                    # 5秒ごとに 45° ずつ向きを変え、0.5 倒したまま、前後 0.8 秒は離してトリガーを1往復
-                    k, u = divmod(now, 5.0)
-                    ang = math.radians(45 * k)
-                    t = 0.0 if not 0.8 <= u < 4.2 else 0.5 - 0.5 * math.cos(2 * math.pi * (u - 0.8) / 3.4)
-                    sx, sy = 0.5 * math.cos(ang), 0.5 * math.sin(ang)
+                    # 画面の矢印の向きに端まで倒し、3秒ごとに、前後 0.8 秒は離してトリガーを1往復
+                    tgt = rec.guide.target if rec.guide else None
+                    ang = math.radians(tgt if tgt is not None else 0)
+                    u = now % 3.0
+                    t = 0.0 if not 0.8 <= u < 2.2 else 0.5 - 0.5 * math.cos(2 * math.pi * (u - 0.8) / 1.4)
+                    sx, sy = math.cos(ang), math.sin(ang)  # ガードに押し当てた端
                 else:
                     t, sx, sy = 0.5 - 0.5 * math.cos(2 * math.pi * now / 8.0), 0.0, 0.0
                 dx, dy = self.true_drift(hand, t, sx)
-                rx, ry = max(-1, min(1, sx + dx)), max(-1, min(1, sy + dy))
+                rx, ry = sx + dx, sy + dy
+                r = math.hypot(rx, ry)
+                if r > 1:  # 実機と同じく半径1の円で頭打ち
+                    rx, ry = rx / r, ry / r
                 ox, oy = self.driver_offset(hand, t, rx, ry)
                 self.latest[hand] = {"connected": True, "trigger": t,
                                      "x": max(-1, min(1, rx - ox)), "y": max(-1, min(1, ry - oy)),
@@ -447,15 +453,21 @@ class Recorder:
         self.samples = 0
         self.message = "準備中"
         self.state = "countdown"
+        self.guide = fit.HoldGuide() if phase == "hold" else None
         self._stop = False
+        self._finish = False
         self._lock = threading.Lock()  # 中断と「保存に入る」をぶつけない
         if start:
             threading.Thread(target=self.run, daemon=True).start()
 
     def stop(self):
-        """中断を頼む。保存より前で間に合えば True"""
+        """中断を頼む。保存より前で間に合えば True。
+        手順4の案内中に MIN_GUIDED 方向以上測れていれば、中断ではなく、そこまでを保存して終える(False を返す)"""
         with self._lock:
             if self.state in ("saving", "done"):
+                return False
+            if self.guide and self.state == "recording" and len(self.guide.done) >= MIN_GUIDED:
+                self._finish = True
                 return False
             self._stop = True
             return True
@@ -487,11 +499,12 @@ class Recorder:
             self.state = "recording"
             rows = []
             t0 = time.monotonic()
-            while not self._stop:
+            while not self._stop and not self._finish:
                 now = time.monotonic() - t0
                 if now >= self.seconds:
                     break
                 s = self.reader.get(self.hand)
+                n = len(rows)
                 if s["connected"]:
                     if use_raw:
                         # 補正はかかったままなので、生の値が途切れた瞬間のサンプルは混ぜない
@@ -500,8 +513,16 @@ class Recorder:
                     else:
                         rows.append((now, s["trigger"], s["x"], s["y"]))
                 self.samples = len(rows)
-                self.progress = now / self.seconds
-                self.message = f"記録中 {len(rows)} サンプル: {guide}"
+                if self.guide:
+                    if len(rows) > n:
+                        self.guide.feed(*rows[-1][1:])
+                    self.progress = self.guide.index / len(fit.GUIDE_DIRS)
+                    self.message = self.guide.message()
+                    if self.guide.finished:
+                        break
+                else:
+                    self.progress = now / self.seconds
+                    self.message = f"記録中 {len(rows)} サンプル: {guide}"
                 time.sleep(1 / RATE)
             if self._stop:
                 self.message = "中断しました"
@@ -619,8 +640,14 @@ def api_get(path, q):
         r = STATE.recorder
         if not r:
             return {"recording": False, "ok": False, "progress": 0, "samples": 0, "message": "待機中"}
-        return {"recording": r.recording, "ok": r.ok, "progress": r.progress, "samples": r.samples,
-                "message": r.message, "phase": r.phase, "hand": r.hand}
+        out = {"recording": r.recording, "ok": r.ok, "progress": r.progress, "samples": r.samples,
+               "message": r.message, "phase": r.phase, "hand": r.hand, "guide": None}
+        g = r.guide
+        if g and r.counting_done and r.recording:
+            # 画面に矢印を出すための情報。target は度(右が 0、反時計回り)
+            out["guide"] = {"target": g.target, "index": g.index, "total": len(fit.GUIDE_DIRS),
+                            "stage": g.stage, "done": list(g.done), "note": g.note}
+        return out
     return {"error": "not found"}, 404
 
 

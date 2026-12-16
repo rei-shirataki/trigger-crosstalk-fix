@@ -207,6 +207,90 @@ ring, note = fit.fit_ring(fit.segment_hold(hold_rec([0, 5, 120, 240, 355], lin_d
 check(ring is not None and ring["dirs_measured"] == 3, f"近い向きの往復(0° をまたぐものも)はまとめる: {note}")
 
 
+# 写真からの仮定: 位置で変わるのは、中心のずれの曲線の大きさと向きだけ。
+# x と y で曲線の形が違っても(x は t², y は t)、向きごとに伸ばして回したものなら消せる
+def curved_center(tr):
+    return 0.10 * tr * tr, -0.06 * tr
+
+
+def rot_drift(tr, x, y):
+    cx, cy = curved_center(tr)
+    z = (1 + 0.5 * x) * complex(math.cos(0.7 * y), math.sin(0.7 * y))
+    w = z * complex(cx, cy)
+    return w.real, w.imag
+
+
+cox, coy = (np.array(v) for v in zip(*[curved_center(c) for c in centers]))
+for rad, clipped in ((0.5, False), (1.0, True)):
+    rec = hold_rec(EIGHT, rot_drift, radius=rad)
+    segs, _ = fit.segment_hold(clip_rec(rec) if clipped else rec)
+    ring, note = fit.fit_ring(segs, cox, coy)
+    before, after = fit.ring_residual(segs, cox, coy, ring)
+    lim = 0.01 if not clipped else before * 0.35
+    check(ring is not None and after < lim,
+          f"中心の曲線を向きごとに伸ばして回したずれを消せる(倒し具合 {rad}): {before:.4f} → {after:.4f} ({note})")
+
+# 雑な記録: 引いている間に親指が細かく揺れても、向きごとの2つの数は中央値で決まるので崩れにくい
+rng = np.random.default_rng(3)
+rec = hold_rec(EIGHT, rot_drift)
+pulling = rec[:, 0] > fit.HOLD_REST
+rec[pulling, 1:] += rng.normal(0, 0.01, (pulling.sum(), 2))
+spikes = np.flatnonzero(pulling)[::40]
+rec[spikes, 1] += 0.15  # ときどき大きく跳ぶ
+segs, _ = fit.segment_hold(rec)
+ring, note = fit.fit_ring(segs, cox, coy)
+_, after = fit.ring_residual(fit.segment_hold(hold_rec(EIGHT, rot_drift))[0], cox, coy, ring)
+check(ring is not None and after < 0.012, f"揺れや跳びのある往復からでも、きれいな往復と同じくらい消せる: 残り {after:.4f}")
+
+# 中心ではずれないのに、倒すとずれる(中心の曲線から形が決まらない)とき、往復から形を作る
+def edge_only(tr, x, y):
+    return 0.15 * x * tr * tr, 0.0
+
+
+z33 = np.zeros(33)
+segs, _ = fit.segment_hold(hold_rec(EIGHT, edge_only, radius=0.6))
+ring, note = fit.fit_ring(segs, z33, z33)
+before, after = fit.ring_residual(segs, z33, z33, ring)
+check(ring is not None and after < before * 0.2,
+      f"中心でずれなくても、往復からずれの形を作って消せる: {before:.4f} → {after:.4f}")
+
+
+# ---------- 手順4の案内 (HoldGuide) ----------
+def guided(dirs, pull=1.0, wiggle=None, r=1.0):
+    """案内の向きに端まで倒し(離したまま 20 サンプル)、1往復(200)して離す(20)。wiggle: その番号の往復の途中で動く"""
+    g = fit.HoldGuide()
+    for k, deg in enumerate(dirs):
+        a = math.radians(deg)
+        for i in range(240):
+            tr = 0.0 if i < 20 or i >= 220 else pull * (0.5 - 0.5 * math.cos(2 * math.pi * (i - 20) / 199))
+            da = 0.3 if wiggle == k and i >= 120 else 0.0
+            dx, dy = flat_drift(tr, 0, 0)
+            x, y = r * math.cos(a + da) + dx, r * math.sin(a + da) + dy
+            c = min(1.0, 1.0 / math.hypot(x, y))  # 実機と同じく半径1で頭打ち
+            g.feed(tr, x * c, y * c)
+    return g
+
+
+g = guided(fit.GUIDE_DIRS)
+check(g.finished and g.done == list(fit.GUIDE_DIRS) and g.message().startswith("8方向"),
+      f"案内どおり8方向を1往復ずつすると終わる ({g.done})")
+segs, dropped = fit.segment_hold(np.array(g.rows))
+ring, note = fit.fit_ring(segs, ox, oy)
+check(len(segs) == 8 and ring is not None, f"案内の記録はそのまま解析に使える ({note})")
+g = fit.HoldGuide()
+check(g.target == 90 and fit.GUIDE_ARROWS[0] == "↑" and "↑" in g.message(), "最初は上を案内する")
+g = guided([0])  # 上を案内しているのに右に倒した
+check(g.index == 0 and g.stage == "aim", "違う向きに倒しても進まない")
+g = guided([90], pull=0.6)
+check(g.index == 0 and "引けていません" in g.message(), f"引き切らなければ進まず、理由を出す: {g.message()}")
+g = guided([90], wiggle=0)
+check(g.index == 0 and "動いた" in g.message(), f"引いている間に動けば進まず、理由を出す: {g.message()}")
+g = guided([90, 45], r=0.6)
+check(g.index == 0, "端まで倒していなければ進まない")
+g = guided([90, 90, 45])  # 上を2回、そのあと右上
+check(g.done == [90, 45], "同じ向きをもう一度やっても、次の向きの案内のまま待つ")
+
+
 def table_data(hold_fn):
     """pull と hold だけの記録で process_hand を通す"""
     pull = [(tr, *flat_drift(tr, 0, 0)) for tr in np.concatenate([np.zeros(60), np.linspace(0, 1, 400)])]
