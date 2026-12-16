@@ -6,27 +6,50 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 読むだけで足りる。成果物のアップロードは actions/upload-artifact が別のトークンで行う
+permissions:
+  contents: read
+
+env:
+  # OpenVR はタグではなくコミットで固定する(v2.18.4)。タグは付け替えられるうえ、
+  # フックは IVRDriverInput の vtable の位置を決め打ちしているので、並びが知らないうちに変わると困る
+  OPENVR_REPO: https://github.com/ValveSoftware/openvr.git
+  OPENVR_COMMIT: 89a78f2224fae83a99334ee87609be92daed17f1
+  # テストの出力は日本語。Windows のランナーは標準出力が cp1252 なので、print で落ちないようにする。
+  # PYTHONUTF8 は使わない(ファイルの既定の文字コードまで変わり、利用者の PC と違う条件になる)
+  PYTHONIOENCODING: utf-8
+
+# Actions はタグではなくコミット SHA で固定する(タグは付け替えられる)。上げるときはコメントの版と SHA を揃える
 jobs:
   # テストは毎回走らせる。Linux の g++ なのは、README のテスト手順と同じで、MSVC の環境設定が要らないため
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: 依存を入れる
         run: |
-          python -m pip install numpy
-          # ビルドと同じ理由でタグを固定する
-          git clone --depth 1 --branch v2.18.4 https://github.com/ValveSoftware/openvr.git "$RUNNER_TEMP/openvr"
+          python -m pip install --require-hashes -r requirements-test.txt
+          git init -q "$RUNNER_TEMP/openvr"
+          git -C "$RUNNER_TEMP/openvr" fetch -q --depth 1 "$OPENVR_REPO" "$OPENVR_COMMIT"
+          git -C "$RUNNER_TEMP/openvr" checkout -q FETCH_HEAD
 
       - name: C++ のテスト(フック本体)
         run: |
           g++ -std=c++17 -Wall -isystem "$RUNNER_TEMP/openvr/headers" -o "$RUNNER_TEMP/test_hook" tests/test_hook.cpp
           "$RUNNER_TEMP/test_hook"
+
+      - name: C++ のテスト(設定ファイルの読み直し)
+        run: |
+          g++ -std=c++17 -Wall -o "$RUNNER_TEMP/test_config" tests/test_config.cpp
+          "$RUNNER_TEMP/test_config"
 
       - name: フィットと補正コア
         run: |
@@ -35,37 +58,119 @@ jobs:
           python tools/fit.py --csv "$RUNNER_TEMP/synth.csv" --out "$RUNNER_TEMP/table.txt"
           "$RUNNER_TEMP/test_compensate" "$RUNNER_TEMP/table.txt"
 
+      - name: ドライバーがコンパイルできる(Linux の g++)
+        run: |
+          cmake -S driver -B "$RUNNER_TEMP/build" "-DOPENVR_HEADERS=$RUNNER_TEMP/openvr/headers"
+          cmake --build "$RUNNER_TEMP/build"
+          test -f "$RUNNER_TEMP/build/package/triggercrosstalkfix/driver.vrdrivermanifest"
+
       - name: Python のテスト
         run: |
           python tests/test_common.py
           python tests/test_consistency.py
           python tests/test_fit.py
+          python tests/test_ui_server.py
           TCF_TEST_COMPENSATE="$RUNNER_TEMP/test_compensate" python tests/e2e_mock.py
+
+  # Windows でしか通らない経路(VirtualProtect での vtable の書き換え、名前付き共有メモリ、
+  # msvcrt でのファイルロック、MSVC でのビルド)を PR と main でも確かめる
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: 依存を入れる
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes -r requirements-test.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git init -q "$env:RUNNER_TEMP\openvr"
+          git -C "$env:RUNNER_TEMP\openvr" fetch -q --depth 1 "$env:OPENVR_REPO" "$env:OPENVR_COMMIT"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C "$env:RUNNER_TEMP\openvr" checkout -q FETCH_HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: C++ のテスト(MSVC)
+        shell: cmd
+        run: |
+          rem MSVC の環境(cl・INCLUDE・LIB)を読み込む。サードパーティーの Action を使わず、vswhere で探す
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 || exit /b 1
+          set "OUT=%RUNNER_TEMP%\msvc"
+          mkdir "%OUT%"
+          rem ドライバーと同じ指定にする(/utf-8: ソースは BOM なし UTF-8、NOMINMAX: windows.h の min/max マクロを止める)
+          set "CLFLAGS=/nologo /std:c++17 /utf-8 /EHsc /W3 /DNOMINMAX"
+          cl %CLFLAGS% /external:W0 /external:I "%RUNNER_TEMP%\openvr\headers" /Fo"%OUT%\\" /Fe"%OUT%\test_hook.exe" tests\test_hook.cpp || exit /b 1
+          "%OUT%\test_hook.exe" || exit /b 1
+          cl %CLFLAGS% /Fo"%OUT%\\" /Fe"%OUT%\test_config.exe" tests\test_config.cpp || exit /b 1
+          "%OUT%\test_config.exe" || exit /b 1
+          cl %CLFLAGS% /Fo"%OUT%\\" /Fe"%OUT%\test_compensate.exe" tests\test_compensate.cpp || exit /b 1
+          python tests\gen_synth.py "%OUT%\synth.csv" || exit /b 1
+          python tools\fit.py --csv "%OUT%\synth.csv" --out "%OUT%\table.txt" || exit /b 1
+          "%OUT%\test_compensate.exe" "%OUT%\table.txt" || exit /b 1
+
+      - name: ドライバーをビルドする(MSVC)
+        shell: pwsh
+        run: |
+          cmake -S driver -B build -A x64 "-DOPENVR_HEADERS=$env:RUNNER_TEMP\openvr\headers"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($f in "build\package\triggercrosstalkfix\driver.vrdrivermanifest",
+                         "build\package\triggercrosstalkfix\bin\win64\driver_triggercrosstalkfix.dll") {
+            if (-not (Test-Path $f)) { throw "$f がありません" }
+          }
+
+      - name: Python のテスト
+        shell: pwsh
+        run: |
+          foreach ($t in "test_common", "test_consistency", "test_fit", "test_ui_server") {
+            python "tests\$t.py"
+            if ($LASTEXITCODE) { throw "$t が失敗しました" }
+          }
+          $env:TCF_TEST_COMPENSATE = "$env:RUNNER_TEMP\msvc\test_compensate.exe"
+          python tests\e2e_mock.py
+          if ($LASTEXITCODE) { throw "e2e_mock が失敗しました" }
 
   # 配布物を作るのはタグと手動実行のときだけ。main へのプッシュや PR のたびに exe を作る必要はない
   windows:
-    needs: test
+    needs: [test, test-windows]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: 設定画面を exe にする
         shell: cmd
+        # 依存は requirements-build.txt でバージョンとハッシュを固定している
         run: build_exe.bat
 
       - name: ドライバーをビルドする
         shell: pwsh
         run: |
-          # タグを固定する。フックは IVRDriverInput の vtable の位置を決め打ちしているので、
-          # 最新版を取ると、要求するインターフェースの版と並びが知らないうちに変わりうる
-          git clone --depth 1 --branch v2.18.4 https://github.com/ValveSoftware/openvr.git "$env:RUNNER_TEMP\openvr"
+          git init -q "$env:RUNNER_TEMP\openvr"
+          git -C "$env:RUNNER_TEMP\openvr" fetch -q --depth 1 "$env:OPENVR_REPO" "$env:OPENVR_COMMIT"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C "$env:RUNNER_TEMP\openvr" checkout -q FETCH_HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake -S driver -B build -A x64 "-DOPENVR_HEADERS=$env:RUNNER_TEMP\openvr\headers"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build --config Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: 配布フォルダにまとめる
         shell: pwsh
@@ -73,16 +178,15 @@ jobs:
           $out = "TriggerCrosstalkFix"
           New-Item -ItemType Directory -Force "$out\driver" | Out-Null
           Copy-Item dist\TriggerCrosstalkFix.exe $out
+          # package_driver ターゲットが DLL とマニフェストを package\ に揃えている
           Copy-Item -Recurse build\package\triggercrosstalkfix "$out\driver\"
-          # マルチ構成ジェネレーターは Release\ 以下に出す
-          if (Test-Path build\Release\driver_triggercrosstalkfix.dll) {
-            New-Item -ItemType Directory -Force "$out\driver\triggercrosstalkfix\bin\win64" | Out-Null
-            Copy-Item build\Release\driver_triggercrosstalkfix.dll "$out\driver\triggercrosstalkfix\bin\win64\"
-          }
           Copy-Item dist_scripts\install.bat, dist_scripts\uninstall.bat, README.md $out
-          if (-not (Test-Path "$out\driver\triggercrosstalkfix\bin\win64\driver_triggercrosstalkfix.dll")) { throw "driver dll が見つかりません" }
+          foreach ($f in "$out\driver\triggercrosstalkfix\driver.vrdrivermanifest",
+                         "$out\driver\triggercrosstalkfix\bin\win64\driver_triggercrosstalkfix.dll") {
+            if (-not (Test-Path $f)) { throw "$f がありません" }
+          }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: TriggerCrosstalkFix
           path: TriggerCrosstalkFix

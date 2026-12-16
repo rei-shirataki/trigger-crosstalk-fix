@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -15,7 +16,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PORT = 8791
 BASE = f"http://127.0.0.1:{PORT}"
+# 全体の期限。普段は 1 分半ほどで終わる。どこかで待ち続けても、CI のジョブ全体を止めないようにする
+TOTAL_SECONDS = float(os.environ.get("TCF_E2E_TIMEOUT", "300"))
+START = time.monotonic()
 fails = 0
+procs = []   # 起動した ui_server.py(期限切れのときに止める)
 
 
 def check(cond, msg):
@@ -40,14 +45,80 @@ def post(path, body, headers=None):
         return e.code, json.load(e)
 
 
-def record(hand, phase, seconds):
-    code, r = post("/api/record", {"hand": hand, "phase": phase, "seconds": seconds})
-    assert code == 200, r
-    while True:
-        time.sleep(0.3)
+def stop(proc):
+    """止まらなければ kill する。wait() に期限を付けないと、ここで止まりうる"""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    proc.log.close()
+
+
+def stderr_tail(proc):
+    if not proc.log.closed:
+        proc.log.flush()
+    try:
+        return Path(proc.log.name).read_text(encoding="utf-8", errors="replace")[-4000:]
+    except OSError as e:
+        return f"(ログを読めない: {e})"
+
+
+def watchdog():
+    # 期限を過ぎたら、子プロセスを止めてから終了する。メインスレッドが HTTP やポーリングで止まっていても抜けられる
+    print(f"NG: 全体の期限 {TOTAL_SECONDS:.0f} 秒を過ぎたので止める", flush=True)
+    for p in procs:
+        try:
+            p.kill()
+        except OSError:
+            pass
+    os._exit(1)
+
+
+def ensure_alive(proc):
+    if proc.poll() is not None:
+        raise SystemExit(f"ui_server.py が終了した (終了コード {proc.returncode}):\n{stderr_tail(proc)}")
+
+
+def start_server(port, extra_env, log_name):
+    """stderr はファイルに出す。PIPE にすると、生きている子の stderr.read() が終わらず止まる"""
+    log = open(Path(tmp) / log_name, "w+b")
+    proc = subprocess.Popen([sys.executable, "-I", str(ROOT / "tools" / "ui_server.py"), "--mock", "--no-browser",
+                             "--port", str(port)], env={**env, **extra_env},
+                            stdout=subprocess.DEVNULL, stderr=log)
+    proc.log = log
+    procs.append(proc)
+    base = f"http://127.0.0.1:{port}"
+    limit = time.monotonic() + 15
+    while time.monotonic() < limit:
+        ensure_alive(proc)
+        try:
+            urllib.request.urlopen(base + "/api/status", timeout=2).close()
+            return proc
+        except Exception:
+            time.sleep(0.1)
+    stop(proc)
+    raise SystemExit("サーバーが 15 秒たっても応答しない:\n" + stderr_tail(proc))
+
+
+def wait_not_recording(seconds):
+    """録画の終わりを待つ。録画時間 + 保存・検証の余裕を過ぎたら失敗にする(サーバーが落ちたときも)"""
+    limit = time.monotonic() + seconds + 30
+    while time.monotonic() < limit:
+        ensure_alive(srv)
         s = get("/api/record/status")
         if not s["recording"]:
             return s
+        time.sleep(0.3)
+    raise SystemExit(f"録画が {seconds + 30:.0f} 秒たっても終わらない: {get('/api/record/status')}")
+
+
+def record(hand, phase, seconds):
+    code, r = post("/api/record", {"hand": hand, "phase": phase, "seconds": seconds})
+    assert code == 200, r
+    return wait_not_recording(seconds)
 
 
 tmp = tempfile.mkdtemp(prefix="tcf_e2e_")
@@ -62,18 +133,12 @@ drv.mkdir(parents=True)
 (Path(tmp) / "enabled.restore").write_text("1\n")
 paths = Path(tmp) / "openvr" / "openvrpaths.vrpath"   # 最初は無い(SteamVR 未起動の状態)
 env = {**os.environ, "TCF_DIR": tmp, "TCF_DRIVER_DIR": str(drv), "TCF_OPENVR_PATHS": str(paths)}
-srv = subprocess.Popen([sys.executable, "-I", str(ROOT / "tools" / "ui_server.py"), "--mock", "--no-browser",
-                        "--port", str(PORT)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+timer = threading.Timer(TOTAL_SECONDS, watchdog)
+timer.daemon = True
+timer.start()
+srv = None
 try:
-    for _ in range(50):
-        try:
-            get("/api/status")
-            break
-        except Exception:
-            time.sleep(0.1)
-    else:
-        raise SystemExit("サーバーが起動しません: " + srv.stderr.read().decode())
-
+    srv = start_server(PORT, {}, "server.log")
     st = get("/api/status")
     check(st["enabled"] and not (Path(tmp) / "enabled.restore").exists(),
           "前回の録画中に止まったままの補正は、起動時にオンへ戻す")
@@ -161,9 +226,7 @@ try:
           "ドライバーから生の値が来ていれば、録画中も補正は止めない")
     code, r = post("/api/record", {"hand": "left", "phase": "pull", "seconds": 8})
     check(code == 409, "録画中の二重開始は 409")
-    while get("/api/record/status")["recording"]:
-        time.sleep(0.3)
-    s = get("/api/record/status")
+    s = wait_not_recording(8)
     check(s["ok"], "pull の録画が成功: " + s["message"])
     check(get("/api/status")["enabled"], "録画が終わっても補正はオンのまま")
 
@@ -182,8 +245,8 @@ try:
     # (録画していない待機中の擬似コントローラーはスティックを動かさない)
     def worst_idle_drift(seconds):
         w = 0.0
-        t0 = time.time()
-        while time.time() - t0 < seconds:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < seconds:
             s = get("/api/live?hand=left")
             w = max(w, (s["x"] ** 2 + s["y"] ** 2) ** 0.5)
             time.sleep(0.05)
@@ -215,24 +278,17 @@ try:
     tbl = Path(tmp) / "table.txt"
     exe = os.environ.get("TCF_TEST_COMPENSATE")  # ビルドした test_compensate の場所(無ければ飛ばす)
     if exe and os.path.exists(exe):
-        out = subprocess.run([exe, str(tbl)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        out = subprocess.run([exe, str(tbl)], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=60)
         check("ok: fit.py の出力を parse できる" in out.stdout, "C++ コアで table.txt を読めた")
     else:
         print("skip: TCF_TEST_COMPENSATE が無いので C++ コアでの読み込みは確かめない")
     check(any(l.startswith("ring ") for l in tbl.read_text(encoding="utf-8").splitlines()), "table.txt に ring 行が入る")
 
     # ring を読めない古いドライバー(shm version 2)が動いているときは、ring 行を書かずに保存して警告する
-    old = subprocess.Popen([sys.executable, "-I", str(ROOT / "tools" / "ui_server.py"), "--mock", "--no-browser",
-                            "--port", str(PORT + 1)], env={**env, "TCF_MOCK_DRIVER_VERSION": "2"},
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    old = start_server(PORT + 1, {"TCF_MOCK_DRIVER_VERSION": "2"}, "server_old.log")
     try:
         old_base = f"http://127.0.0.1:{PORT + 1}"
-        for _ in range(50):
-            try:
-                urllib.request.urlopen(old_base + "/api/status", timeout=5).close()
-                break
-            except Exception:
-                time.sleep(0.1)
         req = urllib.request.Request(old_base + "/api/apply", data=json.dumps({"hand": "left"}).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -242,17 +298,18 @@ try:
               and any(l.startswith("off_x") for l in lines),
               f"古いドライバーには ring 行を書かずに保存し、警告する: {r.get('warning')}")
     finally:
-        old.terminate()
-        old.wait(timeout=5)
+        stop(old)
 
     # 右手は別: まだ何も無い
     check(get("/api/status")["hands"]["right"]["steps"] == [False] * 4, "右手は未測定のまま")
     post("/api/reset", {"hand": "left"})
     check(get("/api/status")["hands"]["left"]["steps"] == [False] * 4, "リセットで測定データが消える")
     check(get("/api/status")["hands"]["left"]["applied"], "リセットしても適用済みテーブルは残る")
+    ensure_alive(srv)
 finally:
-    srv.terminate()
-    srv.wait(timeout=5)
+    timer.cancel()
+    if srv is not None:
+        stop(srv)
     shutil.rmtree(tmp, ignore_errors=True)
 
 print("ALL PASSED" if not fails else f"FAILED ({fails})")

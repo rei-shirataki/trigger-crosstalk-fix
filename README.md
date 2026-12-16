@@ -40,6 +40,7 @@ Quest 3 コントローラーのスティックを TMR に交換したとき、�
 | `core/compensate.hpp` | テーブルの読み込みと補間(依存なし) | ドライバーに組み込み |
 
 設定フォルダ `%LOCALAPPDATA%\TriggerCrosstalkFix\` に `samples.csv` `table.txt` `enabled.txt` を置きます。
+(`*.lock` は、設定画面・`measure.py`・`fit.py` が同時に書いて互いの結果を消さないためのロック用の空ファイルです。)
 ドライバーは `table.txt` と `enabled.txt` を約1秒ごとに読み直すので、**適用に SteamVR の再起動は要りません**。
 
 ## 使い方(Windows)
@@ -73,7 +74,8 @@ driver\triggercrosstalkfix\   ドライバー本体
 
 ポップアップを使わず手動で登録したいときは、SteamVR を終了して `install.bat` を実行してください(解除は `uninstall.bat`)。
 
-Actions を使わず手元で作るなら、Python 3.10 以上の PC で `build_exe.bat` を実行すると `dist\TriggerCrosstalkFix.exe` ができます(ドライバーは下の手順 1)。
+Actions を使わず手元で作るなら、Python 3.12〜3.15 の PC で `build_exe.bat` を実行すると `dist\TriggerCrosstalkFix.exe` ができます(ドライバーは下の手順 1)。
+依存は `requirements-build.txt` でバージョンとハッシュを固定しているので、そこに無い版の Python や、改ざんされたパッケージでは止まります。
 exe は約30MBです(numpy を含むため)。設定画面は専用ウィンドウ(Windows 標準の Edge WebView2)で開き、ウィンドウを閉じると終了します。
 Windows がダークモードなら、画面も暗い配色になります。コンソールは開きません。起動時のメッセージやエラーは設定フォルダの `ui.log` に書かれます。
 WebView2 が使えない PC ではブラウザで開き、終了用の小さなダイアログが出ます(OK で終了)。
@@ -82,11 +84,13 @@ WebView2 が使えない PC ではブラウザで開き、終了用の小さな�
 
 ```
 git clone --depth 1 --branch v2.18.4 https://github.com/ValveSoftware/openvr.git
+rem CI はタグではなくコミット 89a78f2224fae83a99334ee87609be92daed17f1 で固定している(同じもの)
 cmake -S driver -B build -A x64 -DOPENVR_HEADERS=C:\path\to\openvr\headers
 cmake --build build --config Release
 ```
 
 `build\package\triggercrosstalkfix\` ができます(`driver.vrdrivermanifest` と `bin\win64\driver_triggercrosstalkfix.dll`)。
+マニフェストだけを書き換えたときも、ビルドし直せば新しいものに置き換わります。
 このフォルダを SteamVR に登録します。
 
 ```
@@ -134,22 +138,32 @@ SteamVR のログ `C:\Program Files (x86)\Steam\logs\vrserver.txt` で `[Trigger
 - 1分たっても補正が効いていないと見られるときは `警告` が出ます(下の「実機での確認」を参照)
   - `update=0`: フックが一度も呼ばれていない
   - `スティック軸=0`: 入力は届いているが、スティックの部品を捕まえていない(フックより前に部品が作られた可能性)
+  - `トリガー=0`: スティックは捕まえているが、トリガーを捕まえていない(トリガーの深さが分からないので補正できない。設定画面にも補正前の値を出さないので、録画中だけ補正をオフにして測ります)
 - `table.txt` を消すと、約1秒後に補正をやめて素通しになります
+- `table.txt を読めません: line N: ...` が出たときは、ファイルが壊れています(数でない語、NaN、片方の手の `off_y` 抜け など)。
+  ドライバーは前に読めたテーブルで補正を続けるので、設定画面で保存し直してください
+- 「非有限値」は、コントローラーのドライバーから NaN / Inf が届いた回数です。その値は補正せずにそのまま渡します
+- 「送れなかった回数」は、補正後の値を SteamVR に渡して失敗した回数です。次に入力が届いたときに送り直します
 
 ### 旧版(TriggerDriftComp)から移行する
 
 このツールは以前 `TriggerDriftComp` という名前でした。旧版を使っていた場合は、次のように引き継がれます。
 
-- **測定結果**: 新しい設定フォルダ `%LOCALAPPDATA%\TriggerCrosstalkFix\` が無ければ、設定画面かドライバーの起動時に、旧フォルダ `%LOCALAPPDATA%\TriggerDriftComp\` の中身をコピーします。測定し直す必要はありません。旧フォルダは消さずに残すので、不要になったら手で消してください
+- **測定結果**: 新しい設定フォルダ `%LOCALAPPDATA%\TriggerCrosstalkFix\` が無ければ、設定画面かドライバーの起動時に、旧フォルダ `%LOCALAPPDATA%\TriggerDriftComp\` の中身をコピーします。測定し直す必要はありません。旧フォルダは消さずに残すので、不要になったら手で消してください。コピーに失敗したときは新しいフォルダを作らずに旧フォルダをそのまま使い、次の起動でもう一度コピーを試します
 - **ドライバーの登録**: 旧ドライバー `triggerdriftcomp` が登録されたままだと、新旧の両方が補正して二重にかかります。設定画面は旧版の登録を見つけると「ドライバー未登録」と表示するので、ポップアップの「登録する」を押してください。新版を登録し、旧版の登録を外します。`install.bat` で手動登録したときは旧版を外さないので、先に旧版のフォルダの `uninstall.bat` を実行してください
 
 ## テスト(Linux と Windows(MSVC)で実施済み)
 
+GitHub Actions は PR と main へのプッシュのたびに、Linux(g++)と Windows(MSVC)の両方で下のテストを走らせます。
+
 ```
+pip install --require-hashes -r requirements-test.txt                                          # テストに使う numpy(版とハッシュを固定)
 g++ -std=c++17 -isystem <openvr/headers> -o test_hook tests/test_hook.cpp && ./test_hook      # フック本体
 g++ -std=c++17 -o test_compensate tests/test_compensate.cpp && ./test_compensate table.txt    # 補正コア
+g++ -std=c++17 -o test_config tests/test_config.cpp && ./test_config                         # 設定ファイルの読み直しと旧フォルダの引き継ぎ
 python3 tests/gen_synth.py synth.csv && python3 tools/fit.py --csv synth.csv --out table.txt   # フィット
-python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り
+python3 tests/test_common.py                                                                   # 補正の一時停止と復帰、共有メモリの読み取り、複数プロセスの同時保存
+python3 tests/test_ui_server.py                                                                # 録画の同時開始・中断と保存の競合、API の入力検証
 python3 tests/test_consistency.py                                                              # Python と C++ に二重に書いた定数・共有メモリの並びが揃っているか
 python3 tests/test_fit.py                                                                       # 位置依存の確認(端の頭打ちだけでは警告しないか)と、手順4から位置依存の補正を作れるか
 TCF_TEST_COMPENSATE=./test_compensate python3 tests/e2e_mock.py                                # 擬似コントローラーで 録画→適用→補正 を通す
@@ -157,6 +171,7 @@ python3 tools/ui_server.py --mock                                               
 ```
 
 MSVC では `cl /std:c++17 /utf-8 /EHsc /DNOMINMAX /I<openvr/headers> tests\test_hook.cpp` のようにビルドします。
+`e2e_mock.py` は全体で 300 秒(`TCF_E2E_TIMEOUT` で変更可)を過ぎるか、サーバーが落ちると、その場で失敗して終わります。
 
 ## 実機での確認
 

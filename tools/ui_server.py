@@ -62,7 +62,10 @@ CFG = config_dir()
 CSV_PATH = CFG / "samples.csv"
 TABLE_PATH = CFG / "table.txt"
 ENABLED_PATH = CFG / "enabled.txt"
-LOCK = threading.Lock()  # samples.csv / table.txt / enabled.txt の更新をまとめる
+LOCK = threading.Lock()  # samples.csv / table.txt / enabled.txt の更新をまとめる(別プロセスとは tcf_common.file_lock)
+# 録画の開始(「録画中でなければ始める」の確認と STATE.recorder の差し替え)をまとめる。
+# ThreadingHTTPServer はリクエストごとにスレッドを作るので、まとめないと同時に2つ始まり、片方を見失う
+REC_LOCK = threading.Lock()
 
 
 # ---------- 設定ファイル ----------
@@ -431,7 +434,11 @@ class MockReader(Reader):
 
 # ---------- 録画 ----------
 class Recorder:
-    def __init__(self, reader, hand, phase, seconds):
+    """録画の状態は countdown → recording → validating → saving → done と進む。
+    中断(stop)は saving より前なら効き、保存しない。saving に入ったあとの中断は、保存を最後まで済ませる
+    (途中でやめると、置き換えの途中で止まったように見えるだけで得るものがない)"""
+
+    def __init__(self, reader, hand, phase, seconds, start=True):
         self.reader, self.hand, self.phase, self.seconds = reader, hand, phase, seconds
         self.recording = True
         self.counting_done = False
@@ -439,11 +446,27 @@ class Recorder:
         self.progress = 0.0
         self.samples = 0
         self.message = "準備中"
+        self.state = "countdown"
         self._stop = False
-        threading.Thread(target=self.run, daemon=True).start()
+        self._lock = threading.Lock()  # 中断と「保存に入る」をぶつけない
+        if start:
+            threading.Thread(target=self.run, daemon=True).start()
 
     def stop(self):
-        self._stop = True
+        """中断を頼む。保存より前で間に合えば True"""
+        with self._lock:
+            if self.state in ("saving", "done"):
+                return False
+            self._stop = True
+            return True
+
+    def _begin_save(self):
+        """中断されていなければ saving に進んで True。中断されていれば False"""
+        with self._lock:
+            if self._stop:
+                return False
+            self.state = "saving"
+            return True
 
     def run(self):
         paused = False
@@ -455,15 +478,17 @@ class Recorder:
             if not use_raw:
                 paused = pause_enabled(CFG)  # ドライバーが読み直すまでの約1秒は、下のカウントダウンで待つ
             guide = PHASES[self.phase][0]
-            t0 = time.time()
-            while time.time() - t0 < COUNTDOWN and not self._stop:
-                self.message = f"あと{COUNTDOWN - (time.time() - t0):.0f}秒で開始: {guide}"
+            # 経過時間は monotonic で測る。time.time() は時計合わせで戻ったり跳んだりする
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < COUNTDOWN and not self._stop:
+                self.message = f"あと{COUNTDOWN - (time.monotonic() - t0):.0f}秒で開始: {guide}"
                 time.sleep(0.05)
             self.counting_done = True
+            self.state = "recording"
             rows = []
-            t0 = time.time()
+            t0 = time.monotonic()
             while not self._stop:
-                now = time.time() - t0
+                now = time.monotonic() - t0
                 if now >= self.seconds:
                     break
                 s = self.reader.get(self.hand)
@@ -482,35 +507,45 @@ class Recorder:
                 self.message = "中断しました"
                 return
             self.progress = 1.0
+            self.state = "validating"
             err = self.validate(rows)
             if err:
                 self.message = err
                 return
+            # 検証している間に中断されたかもしれないので、保存の直前にもう一度見る
+            if not self._begin_save():
+                self.message = "中断しました"
+                return
             self.save(rows)
             self.ok = True
             self.message = f"記録完了 {len(rows)} サンプル"
+        except Exception as e:  # 保存できなかった など。画面に理由を出す
+            self.message = f"記録に失敗しました: {e}"
         finally:
-            if paused:
-                resume_enabled(CFG)
-            self.recording = False
+            try:
+                if paused:
+                    resume_enabled(CFG)
+            except Exception as e:
+                # 戻せなくても recording は必ず下ろす(下ろさないと、以降の録画がずっと 409 になる)。
+                # 目印は残っているので、次に起動したときに戻す
+                self.message += f"(補正をオンに戻せませんでした: {e})"
+            finally:
+                self.state = "done"
+                self.recording = False
 
     def validate(self, rows):
         if len(rows) < 100:
             return "サンプルが少なすぎます。コントローラーが接続されているか確認してください"
         trig = [r[1] for r in rows]
-        r_max = max(math.hypot(r[2], r[3]) for r in rows)
-        # 開始直後と終了間際は人の操作が追いつかないので、全サンプルではなく大半で判定する
-        frac = lambda pred: sum(1 for t in trig if pred(t)) / len(trig)
         if self.phase == "pull" and max(trig) < 0.8:
             return "トリガーを最後まで引けていません。もう一度記録してください"
         if self.phase == "pull" and self.stick_touched(rows):
             return "記録中にスティックが動いています。スティックから指を離して、もう一度記録してください"
-        if self.phase == "circle1" and frac(lambda t: t >= 0.8) < 0.7:
-            return "トリガーを引き続けられていません。もう一度記録してください"
-        if self.phase == "circle0" and frac(lambda t: t < 0.1) < 0.7:
-            return "トリガーを離したままにできていません。もう一度記録してください"
-        if self.phase in ("circle0", "circle1") and r_max < 0.6:
-            return "スティックを端まで倒せていません。もう一度記録してください"
+        if self.phase in ("circle0", "circle1"):
+            # 合格の条件は解析(fit.tilt_check)と同じ。違うと、合格したのに位置依存を確認できない記録ができる
+            why = fit.circle_problem(self.phase, np.array([(tr, x, y) for _, tr, x, y in rows]))
+            if why:
+                return f"{why}。もう一度記録してください"
         if self.phase == "hold":
             segs, dropped = fit.segment_hold(np.array([(tr, x, y) for _, tr, x, y in rows]))
             # 向きの散らばりだけを見たいので、テーブルは 0 で試す
@@ -547,8 +582,14 @@ class State:
 
 
 def status():
-    data = fit.load(str(CSV_PATH))
-    out = {"enabled": get_enabled(), "vr_ok": STATE.reader.vr_ok, "message": STATE.reader.message,
+    msg = STATE.reader.message
+    try:
+        data = fit.load(str(CSV_PATH))
+    except ValueError as e:
+        # 壊れた記録で画面全体を止めない。測定し直すかリセットすれば直る
+        data = {}
+        msg = msg or f"記録 (samples.csv) が壊れています。リセットして測定し直してください: {e}"
+    out = {"enabled": get_enabled(), "vr_ok": STATE.reader.vr_ok, "message": msg,
            "driver": driver_status(), "hands": {}}
     for h in HANDS:
         steps = [(h, p) in data for p in STEP_ORDER]
@@ -583,31 +624,48 @@ def api_get(path, q):
     return {"error": "not found"}, 404
 
 
+def _is_number(v):
+    # bool は int の仲間だが、秒数としては受け付けない
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def api_post(path, body):
+    if not isinstance(body, dict):
+        return {"error": "JSON のオブジェクトで送ってください"}, 400
     if path == "/api/enabled":
+        # 欠けている・真偽値でないときは変えない。bool(None) で False にすると、空の {} で補正が止まる
+        v = body.get("enabled")
+        if not isinstance(v, bool):
+            return {"error": "enabled は true / false で指定してください"}, 400
         cancel_resume(CFG)  # 録画中に切り替えられたら、録画の終わりに元へ戻さない
-        set_enabled(bool(body.get("enabled")))
+        set_enabled(v)
         return {"enabled": get_enabled()}
     if path == "/api/record":
-        if STATE.recorder and STATE.recorder.recording:
-            return {"error": "すでに記録中です"}, 409
         hand, phase = body.get("hand"), body.get("phase")
-        if hand not in HANDS or phase not in PHASES:
+        if not isinstance(hand, str) or not isinstance(phase, str) or hand not in HANDS or phase not in PHASES:
             return {"error": "hand / phase が不正です"}, 400
-        seconds = float(body.get("seconds") or PHASES[phase][1])
-        if not 2.0 <= seconds <= 120.0:
-            return {"error": "seconds は 2〜120"}, 400
-        if not STATE.reader.get(hand)["connected"]:
-            return {"error": f"{'左' if hand == 'left' else '右'}手のコントローラーが見つかりません"}, 409
-        STATE.recorder = Recorder(STATE.reader, hand, phase, seconds)
+        seconds = body.get("seconds")
+        if seconds is None:
+            seconds = PHASES[phase][1]
+        # NaN は比べると必ず False なので、下の範囲の確認で弾かれる
+        if not _is_number(seconds) or not 2.0 <= float(seconds) <= 120.0:
+            return {"error": "seconds は 2〜120 の数"}, 400
+        seconds = float(seconds)
+        with REC_LOCK:  # 確認から開始までを1つにする
+            if STATE.recorder and STATE.recorder.recording:
+                return {"error": "すでに記録中です"}, 409
+            if not STATE.reader.get(hand)["connected"]:
+                return {"error": f"{'左' if hand == 'left' else '右'}手のコントローラーが見つかりません"}, 409
+            STATE.recorder = Recorder(STATE.reader, hand, phase, seconds)
         return {"started": True}
     if path == "/api/record/stop":
-        if STATE.recorder:
-            STATE.recorder.stop()
-        return {"stopped": True}
+        with REC_LOCK:
+            r = STATE.recorder
+        stopped = bool(r and r.recording and r.stop())
+        return {"stopped": stopped}
     if path == "/api/apply":
         hand = body.get("hand")
-        if hand not in HANDS:
+        if not isinstance(hand, str) or hand not in HANDS:
             return {"error": "hand が不正です"}, 400
         with LOCK:
             try:
@@ -625,9 +683,16 @@ def api_post(path, body):
             res["hold"] = {"segments": hd["segments"], "dropped": hd["dropped"], "note": hd["note"],
                            "ring_max": hd["ring"]["max"] if hd["ring"] else None, "written": d["ring"] is not None,
                            "before": hd["before"], "after": hd["after"]}
+        warnings = []
         if hd and hd["skipped"]:
-            res["warning"] = ("動いているドライバーが古く位置依存の補正を読めないので、その分は入れずに保存しました。"
-                              "ドライバーを更新して SteamVR を再起動してから、もう一度保存してください")
+            warnings.append("動いているドライバーが古く位置依存の補正を読めないので、その分は入れずに保存しました。"
+                            "ドライバーを更新して SteamVR を再起動してから、もう一度保存してください")
+        if d.get("ring_stripped"):
+            names = "・".join("左手" if h == "left" else "右手" for h in d["ring_stripped"])
+            warnings.append(f"動いているドライバーが古いので、{names}のテーブルからも位置依存の補正を外しました"
+                            "(残すと古いドライバーはテーブル全体を読めず、両手とも補正が止まります)。"
+                            f"ドライバーを更新したら、{names}ももう一度保存してください")
+        res["warning"] = " ".join(warnings) or None
         if tilt:
             # ok は「位置依存ありと言えるほどの差が無い」。判定できたかどうかは decided で別に返す
             res["tilt"] = {"dev": tilt[0], "sectors": tilt[1], "ok": fit.tilt_ok(tilt[0], tilt[2]),
@@ -639,7 +704,7 @@ def api_post(path, body):
         return unregister_driver()
     if path == "/api/reset":
         hand = body.get("hand")
-        if hand not in HANDS:
+        if not isinstance(hand, str) or hand not in HANDS:
             return {"error": "hand が不正です"}, 400
         with LOCK:
             drop_hand_rows(CSV_PATH, hand)
@@ -650,8 +715,13 @@ def api_post(path, body):
 STATE = State()
 
 
+MAX_BODY = 65536  # POST の本文の上限。API が受け取るのは小さな JSON だけ
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "TriggerCrosstalkFix"
+    # ソケットの読み書きの期限(秒)。Content-Length より短い本文しか送られてこないとき、ワーカーを止めたままにしない
+    timeout = 10
 
     def log_message(self, *a):  # 毎回のアクセスログは出さない
         pass
@@ -705,7 +775,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(415, {"error": "application/json で送ってください"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+        except ValueError:
+            return self._send(400, {"error": "Content-Length が不正です"})
+        # 負の値を min() で丸めると read(-1) になり、上限を無視して EOF まで読んでしまう
+        if n < 0:
+            return self._send(400, {"error": "Content-Length が不正です"})
+        if n > MAX_BODY:
+            self.close_connection = True  # 本文を読まずに返すので、この接続は使い回さない
+            return self._send(413, {"error": f"本文が大きすぎます(上限 {MAX_BODY} バイト)"})
+        try:
+            raw = self.rfile.read(n)
+        except OSError:  # 期限切れ(socket.timeout は OSError の仲間)など
+            self.close_connection = True
+            return self._send(408, {"error": "本文を読み切れませんでした"})
+        if len(raw) < n:
+            self.close_connection = True
+            return self._send(400, {"error": "本文が Content-Length より短いです"})
+        try:
+            body = json.loads(raw or b"{}")
         except (ValueError, json.JSONDecodeError):
             return self._send(400, {"error": "JSON が不正です"})
         u = urlparse(self.path)
@@ -774,6 +861,12 @@ def main():
         sys.stdout = sys.stdout or log
         sys.stderr = sys.stderr or log
         print(f"---- {time.strftime('%Y-%m-%d %H:%M:%S')} 起動")
+    # 出力先の文字コードで表せない文字があっても落ちないようにする(文字コードは変えない)。
+    # 標準出力をリダイレクトすると、日本語以外の Windows では cp1252 になり、日本語の print で
+    # UnicodeEncodeError になってサーバーごと終了していた(-I で起動すると PYTHONIOENCODING も効かない)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     if resume_enabled(CFG):  # 前回、録画中に終了して補正が止まったままになっていた
         print("前回の録画中に止めた補正をオンに戻しました")
@@ -793,10 +886,17 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        if STATE.recorder:
-            STATE.recorder.stop()
-        resume_enabled(CFG)  # 録画の途中で閉じられ、補正を止めたままのときに戻す
-        srv.shutdown()
+        # どれかが失敗しても残りは必ず行う(特にサーバーの停止)
+        try:
+            if STATE.recorder:
+                STATE.recorder.stop()
+        finally:
+            try:
+                resume_enabled(CFG)  # 録画の途中で閉じられ、補正を止めたままのときに戻す
+            except Exception as e:
+                print(f"補正をオンに戻せませんでした(次の起動時に戻します): {e}")
+            finally:
+                srv.shutdown()
 
 
 if __name__ == "__main__":

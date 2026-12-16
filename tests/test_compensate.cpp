@@ -120,6 +120,64 @@ int main(int argc, char** argv) {
   CHECK(!tcf::parse_tables("hand left\nsat 1 0 0 0.1\n", bad, &err), "sat の値が足りないと失敗");
   CHECK(!tcf::parse_tables("hand left\nsat 1 0 0 0.2 0.1 0\n", bad, &err), "sat の lo > hi は失敗");
 
+  // 不完全・不正なテーブル (#18)。失敗したときは out を変えない(ドライバーは前のテーブルを使い続ける)
+  tcf::Tables keep;
+  tcf::parse_tables("hand left\nbins 2\noff_x 0 0.2\noff_y 0 0\n", keep, &err);
+  auto rejects = [&](const char* txt, const char* msg) {
+    tcf::Tables before = keep;
+    const bool ok = tcf::parse_tables(txt, keep, &err);
+    CHECK(!ok && keep.left.off_x == before.left.off_x, msg);
+    if (!ok) std::printf("      (%s)\n", err.c_str());
+  };
+  rejects("hand left\nbins 2\noff_x 0 0.1\n", "off_y が無い手は失敗(off_x だけでは不完全)");
+  rejects("hand left\nbins 2\noff_y 0 0.1\n", "off_x が無い手は失敗");
+  rejects("hand left\n", "bins も off も無い手は失敗");
+  rejects("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nhand right\nbins 2\noff_x 0 0\n", "後ろの手だけ不完全でも失敗");
+  rejects("hand left\nbins 2\noff_x 0 0.1 abc\noff_y 0 0\n", "必要な数のあとに数でない語があると失敗");
+  rejects("hand left\nbins 2\noff_x 0 0.1abc\noff_y 0 0\n", "語の途中に数でない文字があると失敗");
+  rejects("hand left\nbins 2\noff_x 0 nan\noff_y 0 0\n", "NaN は失敗");
+  rejects("hand left\nbins 2\noff_x 0 inf\noff_y 0 0\n", "Inf は失敗");
+  rejects("hand left\nbins 2\noff_x 0 1e60\noff_y 0 0\n", "float に収まらない値は失敗");
+  rejects("hand left\nbins 2\noff_x 0 5\noff_y 0 0\n", "ずれ量が ±2 を超えると失敗");
+  rejects("hand left\nbins 2x\noff_x 0 0\noff_y 0 0\n", "bins に余計な文字があると失敗");
+  rejects("hand left\nbins 2\nbins 3\noff_x 0 0\noff_y 0 0\n", "bins が2回あり値が違うと失敗");
+  rejects("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nhand left\nbins 2\noff_x 0 0\noff_y 0 0\n", "同じ手が2回あると失敗");
+  rejects("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 1 0 0 0.02 0.1 0 0.05 9\n", "sat の要素が多すぎると失敗");
+  rejects("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 1 0 0 0.02 nan 0\n", "sat に NaN があると失敗");
+  rejects("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nsat 2 0 0 0.02 0.1 0\n", "sat の向きが単位ベクトルでないと失敗");
+  rejects("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nreach 0.9 0.9 nan 0.9\n", "reach に NaN があると失敗");
+  rejects("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring nan 4\nring_x 0 0 0 0 0 0 0 0\nring_y 0 0 0 0 0 0 0 0\n",
+          "ring の半径が NaN だと失敗");
+  rejects("hand left\nbins 2\noff_x 0 0\noff_y 0 0\nring 0.5 4\nring_x 0 0 0 0 0 0 0 inf\nring_y 0 0 0 0 0 0 0 0\n",
+          "ring_x に Inf があると失敗");
+  CHECK(tcf::parse_tables("", bad, &err) && !bad.left.valid() && !bad.right.valid(), "空のファイルは両手なし(素通し)として読める");
+  CHECK(tcf::parse_tables("hand left\nbins 2\noff_x 0 +0.1\noff_y -0 1e-1\n", bad, &err) && near(bad.left.off_y[1], 0.1f),
+        "符号付き・指数表記の数は読める");
+
+  // 非有限の入力は補正せず素通し (#18)。NaN が添字の計算に入ると未定義動作
+  const float qnan = std::nanf(""), pinf = INFINITY;
+  CHECK(near(tcf::lookup(t.left.off_x, qnan), 0.0f), "lookup: トリガー NaN は 0 とみなす");
+  CHECK(near(tcf::lookup(t.left.off_x, pinf), 0.3f) && near(tcf::lookup(t.left.off_x, -pinf), 0.0f), "lookup: ±Inf は端に丸める");
+  CHECK(std::isnan(tcf::correct_axis(t.left.off_x, 1.0f, qnan)), "correct_axis: 生の値が NaN ならそのまま返す");
+  CHECK(near(tcf::correct_axis(t.left.off_x, qnan, 0.5f), 0.5f), "correct_axis: トリガーが NaN なら補正しない");
+  for (const tcf::HandTable* h : {&t.left, &st.left, &gt.left, &gs.left, &rt.left}) {
+    for (float tr : {qnan, pinf, -pinf}) {
+      tcf::correct_xy(*h, tr, 0.3f, 0.4f, &ox, &oy);
+      if (!(ox == 0.3f && oy == 0.4f)) { std::printf("NG: トリガー %f で素通しでない\n", tr); ++fails; }
+    }
+    tcf::correct_xy(*h, 1.0f, qnan, 0.4f, &ox, &oy);
+    if (!(std::isnan(ox) && oy == 0.4f)) { std::printf("NG: x が NaN で素通しでない\n"); ++fails; }
+    tcf::correct_xy(*h, 0.5f, 0.3f, pinf, &ox, &oy);
+    if (!(ox == 0.3f && std::isinf(oy))) { std::printf("NG: y が Inf で素通しでない\n"); ++fails; }
+  }
+  std::printf("ok: correct_xy: トリガー・x・y のどれかが NaN / Inf なら、どのテーブルでも素通し\n");
+  float ex, ey;
+  tcf::ring_offset(gt.left.ring, 2, 1.0f, qnan, 0.5f, &ex, &ey);
+  CHECK(ex == 0.0f && ey == 0.0f, "ring_offset: 位置が NaN なら追加のずれは 0");
+  float sx = qnan, sy = 0.9f;
+  tcf::stretch_rim(rt.left.sat.reach, &sx, &sy);
+  CHECK(std::isnan(sx) && sy == 0.9f, "stretch_rim: NaN の位置は変えない");
+
   if (argc > 1) {  // fit.py の出力を読んで、合成データの真値で検証する
     std::ifstream f(argv[1]);
     std::stringstream ss;

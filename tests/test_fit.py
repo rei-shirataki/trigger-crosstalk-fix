@@ -182,5 +182,137 @@ check(d["ring"] is not None and any(l.startswith("ring ") for l in fit.fmt_block
 _, _, d, _ = fit.process_hand(table_data(lin_drift), "left", allow_ring=False)
 check(d["ring"] is None and d["hold"]["skipped"], "ドライバーが ring を読めないなら、位置依存があっても書かない")
 
+
+# 両手に ring がある状態で古いドライバーに戻し、片手だけ保存し直す (#23)
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+
+import tcf_common  # noqa: E402
+
+tmpd = Path(tempfile.mkdtemp(prefix="tcf_fit_"))
+try:
+    csv_path, tbl_path = tmpd / "samples.csv", tmpd / "table.txt"
+    data = table_data(lin_drift)
+    for hand in ("left", "right"):
+        for (_, phase), a in data.items():
+            tcf_common.save_phase_rows(csv_path, hand, phase,
+                                       [(hand, phase, f"{i / 90:.4f}", f"{t:.5f}", f"{x:.5f}", f"{y:.5f}")
+                                        for i, (t, x, y) in enumerate(a)])
+    for hand in ("left", "right"):
+        fit.apply_hand(str(csv_path), str(tbl_path), hand)
+    blocks = fit.read_existing(str(tbl_path))
+    check(all(any(l.startswith("ring ") for l in blocks[h]) for h in ("left", "right")), "ring 対応版で両手に ring を書いた")
+    _, _, d, _ = fit.apply_hand(str(csv_path), str(tbl_path), "left", allow_ring=False)
+    lines = tbl_path.read_text(encoding="utf-8").splitlines()
+    blocks = fit.read_existing(str(tbl_path))
+    check(not any(l.split()[0] in fit.RING_KEYS for l in lines if l and not l.startswith("#")),
+          "古いドライバー向けに片手だけ保存し直すと、反対の手の ring も消える")
+    check(d["ring_stripped"] == ["right"], f"反対の手から外したことを返す: {d['ring_stripped']}")
+    check({l.split()[0] for l in blocks["right"]} >= {"hand", "bins", "off_x", "off_y"},
+          "反対の手の ring 以外の行(off_x など)は残す")
+    _, _, d, _ = fit.apply_hand(str(csv_path), str(tbl_path), "left", allow_ring=False)
+    check(d["ring_stripped"] == [], "外すものが無ければ何も返さない")
+finally:
+    shutil.rmtree(tmpd, ignore_errors=True)
+
+# ---------- 異常な入力と境界条件 (#22) ----------
+import subprocess  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+tmpd = Path(tempfile.mkdtemp(prefix="tcf_fit22_"))
+try:
+    hdr = "hand,phase,time,trigger,x,y\n"
+    good_row = "left,pull,0.0,0.5,0.1,0.1\n"
+    for body, what in (("left,pull,0.1,nan,0.1,0.1\n", "NaN"), ("left,pull,0.1,0.5,inf,0.1\n", "Inf"),
+                       ("left,pull,0.1,0.5,abc,0.1\n", "数でない値"), ("left,pull,0.1,0.5,0.1\n", "列の足りない行"),
+                       ("left,pull,0.1,1.5,0.1,0.1\n", "範囲外のトリガー"), ("left,pull,0.1,0.5,0.1,-3\n", "範囲外のスティック")):
+        f = tmpd / "bad.csv"
+        f.write_text(hdr + good_row + body)
+        try:
+            fit.load(str(f))
+            check(False, f"{what} を含む記録は読まない")
+        except ValueError as e:
+            check("3 行目" in str(e), f"{what} を含む記録は行番号付きで拒否する: {e}")
+    f.write_text("a,b\n1,2\n")
+    try:
+        fit.load(str(f))
+        check(False, "見出しが違う記録は読まない")
+    except ValueError as e:
+        check("見出し" in str(e), f"見出しが違う記録は拒否する: {e}")
+    try:
+        fit.fmt_block("left", [0.0, float("nan")], [0.0, 0.0])
+        check(False, "NaN を含むテーブルは書かない")
+    except ValueError:
+        check(True, "NaN を含むテーブルは書かない(書く直前にも確かめる)")
+
+    def run_fit(*args):
+        return subprocess.run([sys.executable, str(ROOT / "tools" / "fit.py"), *args],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+
+    # 全部の手で失敗したら table.txt を変えず、0 以外で終わる
+    tbl = tmpd / "table.txt"
+    tbl.write_text("hand left\nbins 2\noff_x 0 0.1\noff_y 0 0\nhand right\nbins 2\noff_x 0 0.2\noff_y 0 0\n")
+    before = tbl.read_text()
+    only_circle = tmpd / "circle.csv"
+    only_circle.write_text(hdr + "".join(f"{h},circle0,{i},0,0.5,0\n" for h in ("left", "right") for i in range(60)))
+    r = run_fit("--csv", str(only_circle), "--out", str(tbl))
+    check(r.returncode == 1 and tbl.read_text() == before,
+          f"どの手も作れなければ table.txt を変えず、終了コード 1 ({r.returncode})")
+    # 一部の手だけ作れたら、その手だけ書き、作れなかった手は前のまま。終了コード 2
+    part = tmpd / "part.csv"
+    rows = [f"left,pull,{i / 90:.4f},{t:.5f},{x:.5f},{y:.5f}\n" for i, (t, x, y) in enumerate(data[("left", "pull")])]
+    part.write_text(hdr + "".join(rows) + "".join(f"right,circle0,{i},0,0.5,0\n" for i in range(60)))
+    r = run_fit("--csv", str(part), "--out", str(tbl))
+    blocks = fit.read_existing(str(tbl))
+    check(r.returncode == 2 and blocks["right"] == ["hand right", "bins 2", "off_x 0 0.2", "off_y 0 0"]
+          and "bins 33" in blocks["left"],
+          f"一部の手だけ作れたら、その手だけ書いて終了コード 2 ({r.returncode})")
+    r = run_fit("--csv", str(part), "--out", str(tmpd / "t1.txt"), "--bins", "1")
+    check(r.returncode == 2 and "--bins" in r.stderr and not (tmpd / "t1.txt").exists(), "--bins 1 はゼロ除算ではなく引数のエラー")
+    try:
+        fit.fit_hand(data[("left", "pull")], 1)
+        check(False, "bins=1 は ValueError")
+    except ValueError:
+        check(True, "fit_hand に bins=1 を渡すと ValueError")
+
+    # measure.py の引数は SteamVR に繋ぐ前に確かめる(--seconds nan だと記録が終わらなかった)
+    for bad in (["--seconds", "nan"], ["--seconds", "inf"], ["--seconds", "0"], ["--stick-axis", "9"]):
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "measure.py"), "--hand", "left", "--phase", "pull", *bad],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                           env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
+        check(r.returncode == 2 and "SteamVR" not in r.stderr + r.stdout and not (tmpd / "cfg").exists(),
+              f"measure.py {' '.join(bad)} は VR に繋ぐ前に引数のエラー ({r.returncode})")
+finally:
+    shutil.rmtree(tmpd, ignore_errors=True)
+
+
+# 手順4: 往復の間の離していた区間が短くても、押している最中のサンプルを本当の位置に混ぜない
+def quick_release_rec(gap, pos=(0.5, 0.0)):
+    """同じ位置で2往復。トリガーは 0.95 から一気に 0 に戻し、間に gap サンプルだけ離す"""
+    rows = []
+    for k, n in ((0, 30), (1, 100), (0, gap), (1, 100), (0, 30)):
+        for _ in range(n):
+            tr = 0.95 if k else 0.0
+            dx, dy = flat_drift(tr, *pos)
+            rows.append((tr, pos[0] + dx, pos[1] + dy))
+    return np.array(rows)
+
+
+segs, dropped = fit.segment_hold(quick_release_rec(fit.HOLD_ANCHOR // 2))
+check(len(segs) == 2 and dropped == 0 and all(abs(sg["p"][0] - 0.5) < 1e-6 and abs(sg["p"][1]) < 1e-6 for sg in segs),
+      f"離していた区間が短くても、その区間だけから本当の位置を取る ({len(segs)} 使えた / {dropped} 捨てた)")
+segs, dropped = fit.segment_hold(quick_release_rec(fit.HOLD_ANCHOR // 2 - 1))
+check(len(segs) == 0 and dropped == 2, "離していた区間が短すぎる往復は捨てる")
+
+# 円の記録: 録画の合格条件と解析の条件が同じ
+c0 = circle(0.0, 0.9, none)
+c1_light = circle(0.85, 0.9, additive)  # 引き切っていない
+c1_full = circle(0.95, 0.9, additive)
+check(fit.circle_problem("circle1", c1_light) is not None and fit.tilt_check(c0, c1_light, (0, 0), ox, oy) is None,
+      "トリガー 0.85 の円は、録画でも不合格にする(解析では使えないので)")
+check(fit.circle_problem("circle1", c1_full) is None and fit.circle_problem("circle0", c0) is None
+      and fit.tilt_check(c0, c1_full, (0, 0), ox, oy) is not None, "録画で合格した円は、解析でも使える")
+check(fit.circle_problem("circle0", circle(0.0, 0.4, none)) is not None, "端まで倒していない円は不合格")
+
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)
