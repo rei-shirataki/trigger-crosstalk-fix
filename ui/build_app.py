@@ -101,7 +101,7 @@ DRV_CSS = r'''
   .drv-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
   .drv-modal [hidden] { display: none; }
   .drv-modal .btn-primary:disabled { opacity: 0.5; cursor: default; }
-  .steam-status.needs-action { cursor: pointer; }
+  .steam-status { cursor: pointer; } /* 未登録なら登録、登録済みなら解除のポップアップを開く */
 '''
 DRV_HTML = r'''<div class="drv-overlay" id="drvOverlay" hidden>
   <div class="drv-modal" role="dialog" aria-modal="true" aria-labelledby="drvTitle">
@@ -427,8 +427,29 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
       drvTitle.textContent = '登録できませんでした';
       drvBody.textContent = msg;
       drvRegister.textContent = 'もう一度';
+    } else if (mode === 'manage') {
+      drvTitle.textContent = 'ドライバーの登録を解除します';
+      drvBody.textContent = 'SteamVR からこのツールのドライバーの登録を外します(アンインストール)。測定データと補正テーブルは消さないので、あとで登録し直せばそのまま使えます。'
+        + (d.steamvr_running ? ' 起動中の SteamVR は、終了するまで補正を続けます。' : '');
+      drvLater.textContent = 'キャンセル';
+      drvRegister.textContent = '登録を解除';
+    } else if (mode === 'unbusy') {
+      drvRegister.disabled = true;
+      drvLater.hidden = true;
+      drvRegister.textContent = '解除中…';
+    } else if (mode === 'undone') {
+      drvTitle.textContent = '登録を解除しました';
+      drvBody.textContent = 'SteamVR を起動し直すと、ドライバーは読み込まれなくなります。もう一度使うときは、上の「ドライバー未登録」を押して登録してください。'
+        + (msg ? ' ' + msg : '');
+      drvRegister.hidden = true;
+      drvLater.textContent = '閉じる';
+    } else if (mode === 'unerror') {
+      drvTitle.textContent = '登録を解除できませんでした';
+      drvBody.textContent = msg;
+      drvRegister.textContent = 'もう一度';
     }
-    (drvRegister.hidden || drvRegister.disabled ? drvLater : drvRegister).focus();
+    // 解除の確認では、Enter だけで外れてしまわないようキャンセル側に置く
+    (drvRegister.hidden || drvRegister.disabled || mode === 'manage' ? drvLater : drvRegister).focus();
   }
 
   function drvShowFor(d) { drvShow(d.dir_found ? 'ask' : 'missing'); }
@@ -436,9 +457,24 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
 
   drvLater.addEventListener('click', drvClose);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !drvOverlay.hidden && drvMode !== 'busy') drvClose();
+    if (e.key === 'Escape' && !drvOverlay.hidden && drvMode !== 'busy' && drvMode !== 'unbusy') drvClose();
   });
+  async function drvUnregister() {
+    drvShow('unbusy');
+    try {
+      const r = await api('/api/driver/unregister', {});
+      if (r.error) { drvShow('unerror', r.error); return; }
+      // 解除すると未登録になり、updateDriverUI が登録のポップアップを自動で開き直してしまうので、閉じた扱いにしておく
+      drvDismissed = true;
+      drvInfo = Object.assign({}, drvInfo, { registered: false });
+      drvShow('undone', r.steamvr_running ? 'いま起動中の SteamVR は、いったん終了してください。' : '');
+      refreshStatus();
+    } catch (e) {
+      drvShow('unerror', 'サーバーに繋がりません');
+    }
+  }
   drvRegister.addEventListener('click', async () => {
+    if (drvMode === 'manage' || drvMode === 'unerror') { drvUnregister(); return; }
     drvShow('busy');
     try {
       const r = await api('/api/driver/register', {});
@@ -451,7 +487,9 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
     }
   });
   vrBadge.addEventListener('click', () => {
-    if (drvInfo && !drvInfo.registered) { drvDismissed = false; drvShowFor(drvInfo); }
+    if (!drvInfo || !drvOverlay.hidden) return;
+    if (!drvInfo.registered) { drvDismissed = false; drvShowFor(drvInfo); }
+    else drvShow('manage');
   });
 
   function updateDriverUI(st) {
@@ -459,6 +497,7 @@ LIVE_CODE = r"""  // ===== ライブ接続 (ui_server.py) =====
     const reg = st.driver.registered;
     vrBadgeText.textContent = !reg ? 'ドライバー未登録' : (st.vr_ok ? 'SteamVR 接続中' : 'SteamVR 未接続');
     vrBadge.classList.toggle('needs-action', !reg);
+    vrBadge.title = reg ? 'クリックでドライバーの登録を解除' : 'クリックでドライバーを登録';
     if (!reg && !drvDismissed && drvOverlay.hidden) drvShowFor(st.driver);
   }
 

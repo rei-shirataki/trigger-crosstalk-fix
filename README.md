@@ -67,6 +67,10 @@ driver\triggercrosstalkfix\   ドライバー本体
 2. SteamVR を(起動中なら一度終了して)起動し直します
 3. 下の「2. 測定して適用する」の手順で測定します
 
+登録を解除(アンインストール)したいときは、登録済みの状態で画面上部の「SteamVR 接続中 / 未接続」を押し、「登録を解除」を押します。
+新旧(`triggercrosstalkfix` / `triggerdriftcomp`)どちらのフォルダ名の登録も外します。測定データと補正テーブル(設定フォルダ)は消さないので、登録し直せばそのまま使えます。
+起動中の SteamVR は終了するまでドライバーを読み込んだままです。
+
 ポップアップを使わず手動で登録したいときは、SteamVR を終了して `install.bat` を実行してください(解除は `uninstall.bat`)。
 
 Actions を使わず手元で作るなら、Python 3.10 以上の PC で `build_exe.bat` を実行すると `dist\TriggerCrosstalkFix.exe` ができます(ドライバーは下の手順 1)。

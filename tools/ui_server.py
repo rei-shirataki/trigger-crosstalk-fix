@@ -163,9 +163,30 @@ def steamvr_running():
 LEGACY_DRIVER_NAME = "triggerdriftcomp"
 
 
-def _legacy_entries(ext):
+def _dir_name(e):
     # os.path.basename は Linux だと \ で区切らないので、テストを CI(Linux)でも通すために両方で区切る
-    return [e for e in ext if str(e).rstrip("\\/").replace("\\", "/").rsplit("/", 1)[-1].lower() == LEGACY_DRIVER_NAME]
+    return str(e).rstrip("\\/").replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _legacy_entries(ext):
+    return [e for e in ext if _dir_name(e) == LEGACY_DRIVER_NAME]
+
+
+def _own_entries(ext):
+    # 自分の場所(find_driver_dir)と一致するかではなくフォルダ名で選ぶ。exe のフォルダを移動・削除したあとに残った
+    # 古い場所の登録も外せるし、driver フォルダが見つからない状態でも解除できる
+    return [e for e in ext if _dir_name(e) in ("triggercrosstalkfix", LEGACY_DRIVER_NAME)]
+
+
+def _write_paths(data):
+    """openvrpaths.vrpath を直接書き換える。最初の1回だけ .bak を残し、途中で落ちても壊れないよう置き換えで書く"""
+    pf = openvr_paths_file()
+    bak = pf.with_name(pf.name + ".bak")
+    if not bak.exists():
+        shutil.copy2(pf, bak)
+    tmp = pf.with_name(pf.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, pf)
 
 
 def driver_status():
@@ -193,7 +214,6 @@ def register_driver():
     if not st["paths_file"]:
         return {"error": "SteamVR をまだ一度も起動していないようです。SteamVR を起動してから、もう一度試してください"}, 409
     d, _ = find_driver_dir()
-    pf = openvr_paths_file()
     legacy = st["legacy"]
     method = None
     try:
@@ -214,18 +234,13 @@ def register_driver():
                         method = "vrpathreg"
                     break
         if method is None:  # vrpathreg が使えない・効かなかったときは、同じ内容を直接書く
-            bak = pf.with_name(pf.name + ".bak")
-            if not bak.exists():
-                shutil.copy2(pf, bak)
             data = _read_paths()
             ext = data.get("external_drivers") or []
             ext = [e for e in ext if e not in _legacy_entries(ext)]
             if not any(_norm(e) == _norm(d) for e in ext):
                 ext.append(str(d))
             data["external_drivers"] = ext
-            tmp = pf.with_name(pf.name + ".tmp")
-            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, pf)
+            _write_paths(data)
             method = "json"
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         return {"error": f"登録に失敗しました: {e}"}, 500
@@ -233,6 +248,45 @@ def register_driver():
     if not st["registered"]:
         return {"error": "登録したはずですが、確認できませんでした。install.bat を試してください"}, 500
     return {"registered": True, "method": method, "removed_legacy": legacy, "steamvr_running": st["steamvr_running"]}
+
+
+def unregister_driver():
+    """SteamVR から新旧のドライバーの登録を外す(uninstall.bat と同じ)。測定データとテーブルは消さない"""
+    running = steamvr_running()
+    pf = openvr_paths_file()
+    if not pf.exists():
+        return {"unregistered": True, "already": True, "removed": [], "steamvr_running": running}
+    method = None
+    try:
+        data = _read_paths()
+        ours = _own_entries(data.get("external_drivers") or [])
+        if not ours:
+            return {"unregistered": True, "already": True, "removed": [], "steamvr_running": running}
+        if os.name == "nt":
+            for rt in data.get("runtime") or []:
+                exe = Path(rt) / "bin" / "win64" / "vrpathreg.exe"
+                if exe.exists():
+                    for e in ours:  # vrpathreg は登録されている文字列そのもので照合するので、書いてあるとおりに渡す
+                        subprocess.run([str(exe), "removedriver", e], capture_output=True, text=True,
+                                       timeout=20, creationflags=0x08000000)
+                    if not _own_entries(_read_paths().get("external_drivers") or []):
+                        method = "vrpathreg"
+                    break
+        if method is None:  # vrpathreg が使えない・外しきれなかったときは、直接書く
+            data = _read_paths()
+            ext = data.get("external_drivers") or []
+            data["external_drivers"] = [e for e in ext if e not in _own_entries(ext)]
+            _write_paths(data)
+            method = "json"
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return {"error": f"登録の解除に失敗しました: {e}"}, 500
+    try:
+        left = _own_entries(_read_paths().get("external_drivers") or [])
+    except (OSError, ValueError) as e:
+        return {"error": f"解除したはずですが、確認できませんでした: {e}"}, 500
+    if left:
+        return {"error": "解除したはずですが、まだ登録が残っています。uninstall.bat を試してください"}, 500
+    return {"unregistered": True, "method": method, "removed": ours, "steamvr_running": running}
 
 
 # ---------- コントローラー入力 ----------
@@ -581,6 +635,8 @@ def api_post(path, body):
         return res
     if path == "/api/driver/register":
         return register_driver()
+    if path == "/api/driver/unregister":
+        return unregister_driver()
     if path == "/api/reset":
         hand = body.get("hand")
         if hand not in HANDS:
