@@ -258,5 +258,155 @@ try:
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
+
+# ---------- SteamVR との接続 (VrReader) ----------
+class FakeOpenVR:
+    """pyopenvr の代わり。server が起動中の vrserver の PID(None なら未起動)"""
+    VRApplication_Background = 3
+    VREvent_Quit = 700
+    TrackedControllerRole_LeftHand = 1
+    TrackedControllerRole_RightHand = 2
+    k_unTrackedDeviceIndexInvalid = 0xFFFFFFFF
+
+    def __init__(self):
+        self.server = None
+        self.peer = None  # 繋いでいる vrserver
+        self.inits = []
+        self.shutdowns = 0
+        self.events = []
+
+    def init(self, app_type):
+        self.inits.append(app_type)
+        if self.server is None:
+            raise RuntimeError("VRInitError_Init_NoServerForBackgroundApp")
+        self.peer = self.server
+
+    def VRSystem(self):
+        return FakeVRSystem(self)
+
+    def shutdown(self):
+        self.shutdowns += 1
+        self.peer = None
+
+
+class FakeVRSystem:
+    def __init__(self, vr):
+        self.vr = vr
+
+    def pollNextEvent(self, ev):
+        if not self.vr.events:
+            return False
+        ev.eventType = self.vr.events.pop(0)
+        return True
+
+    def getTrackedDeviceIndexForControllerRole(self, role):
+        return role
+
+    def isTrackedDeviceConnected(self, idx):
+        # 実機と同じく、消えた vrserver への呼び出しは例外を投げず「未接続」を返すだけ
+        return self.vr.peer is not None and self.vr.peer == self.vr.server
+
+    def getControllerState(self, idx):
+        ax = type("Axis", (), {"x": 0.25, "y": -0.5})
+        trig = type("Axis", (), {"x": 0.75, "y": 0.0})
+        return True, type("State", (), {"rAxis": [ax, trig]})
+
+
+class FakeShm:
+    def version(self):
+        return None
+
+    def get(self, hand):
+        return None
+
+
+class FakeEvent:
+    eventType = 0
+
+
+class FakeWatch:
+    """ProcessWatch の代わり。覚えた PID が今の vrserver でなければ終わったとみなす"""
+
+    def __init__(self, pids):
+        self.pids = set(pids or ())
+
+    def known(self):
+        return bool(self.pids)
+
+    def any_exited(self):
+        return any(p != vr.server for p in self.pids)
+
+    def all_exited(self):
+        return all(p != vr.server for p in self.pids)
+
+    def close(self):
+        pass
+
+
+vr = FakeOpenVR()
+us.vrserver_pids = lambda: {vr.server} if vr.server is not None else set()
+us_ProcessWatch = us.ProcessWatch  # 本物は最後に確かめる
+us.ProcessWatch = FakeWatch
+r = us.VrReader(start=False)
+ev = FakeEvent()
+shm = FakeShm()
+
+# SteamVR が起動していないときは繋がらず、Background で init する(Other だと vrserver を自分で起動してしまう)
+r.step(vr, shm, ev)
+check(not r.vr_ok and vr.inits == [vr.VRApplication_Background], "SteamVR が無いときは Background で init して失敗する")
+check(not r.get("left")["connected"], "SteamVR が無いときは未接続")
+
+# SteamVR が起動したら繋がり、値を読める
+vr.server = 100
+r.step(vr, shm, ev)
+s = r.get("left")
+check(r.vr_ok and s["connected"] and s["trigger"] == 0.75 and s["x"] == 0.25, f"SteamVR が起動したら繋がる ({s})")
+
+# Quit を受けたらすぐ切断し、その vrserver が残っている間は繋ぎ直さない
+vr.events = [vr.VREvent_Quit]
+n_init, n_shut = len(vr.inits), vr.shutdowns
+r.step(vr, shm, ev)
+check(vr.shutdowns == n_shut + 1 and not r.vr_ok and not r.get("left")["connected"], "Quit を受けたら切断する")
+for _ in range(3):
+    r.step(vr, shm, ev)
+check(len(vr.inits) == n_init, "Quit を受けた vrserver が残っている間は繋ぎ直さない")
+
+# その vrserver が消えたら、また起動を待つ。新しい vrserver が起動したら繋がる
+vr.server = None
+r.step(vr, shm, ev)
+check(len(vr.inits) == n_init + 1 and not r.vr_ok, "vrserver が消えたら繋ぎ直しを試す")
+vr.server = 200
+r.step(vr, shm, ev)
+check(r.vr_ok and r.get("left")["connected"], "SteamVR を起動し直したら繋がり直す")
+
+# Quit なしで vrserver が入れ替わっても(落ちた・別の vrserver に置き換わった)、PID で気づいて繋ぎ直す
+r.step(vr, shm, ev)
+check(r.get("left")["connected"], "vrserver が変わらなければ繋いだまま")
+vr.server = 300
+r.step(vr, shm, ev)
+check(not r.get("left")["connected"] and vr.peer is None, "繋いだ vrserver が消えたら切断する")
+r.step(vr, shm, ev)
+check(r.vr_ok and r.get("left")["connected"] and vr.peer == 300, "新しい vrserver に繋ぎ直す")
+
+# tasklist の CSV から PID を拾う。該当なしの行(言語で文言が変わる)は拾わない
+out = ('"vrserver.exe","51320","Console","1","123,456 K"\n'
+       '"VRServer.exe","51321","Console","1","1,024 K"\n')
+check(us.parse_tasklist_pids(out, "vrserver.exe") == {51320, 51321}, "tasklist の出力から PID を拾う")
+check(us.parse_tasklist_pids("情報: 指定された条件に一致するタスクは実行されていません。\n", "vrserver.exe") == set(),
+      "該当なしのときは空")
+
+# 本物の ProcessWatch: 動いているプロセス(自分)は終わっていない、終わったプロセスは終わっている
+if os.name == "nt":
+    import subprocess
+    w = us_ProcessWatch([os.getpid()])
+    check(w.known() and not w.any_exited(), "動いているプロセスは終わっていない")
+    w.close()
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    w = us_ProcessWatch([child.pid])
+    child.wait()
+    check(w.known() and w.all_exited(), "終わったプロセスは終わっている")
+    w.close()
+check(not us_ProcessWatch(None).known(), "PID が分からなければ何も分からない")
+
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)

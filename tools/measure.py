@@ -41,10 +41,11 @@ def open_vr():
     except ImportError:
         sys.exit("pyopenvr が必要です: pip install openvr")
     try:
-        # VRApplication_Other は SteamVR を勝手に起動せず、入力状態だけ読める
-        openvr.init(openvr.VRApplication_Other)
+        # Background にする。Other だと SteamVR が起動していないとき vrserver を自分で起動してしまう。
+        # その vrserver は、あとから利用者が SteamVR を起動すると消える (#31)
+        openvr.init(openvr.VRApplication_Background)
     except openvr.OpenVRError as e:
-        sys.exit(f"SteamVR に接続できません: {e}")
+        sys.exit(f"SteamVR に接続できません。SteamVR を起動してから実行してください: {e}")
     return openvr, openvr.VRSystem()
 
 
