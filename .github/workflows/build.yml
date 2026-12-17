@@ -68,7 +68,7 @@ jobs:
         run: |
           python tests/test_common.py
           python tests/test_consistency.py
-          python tests/test_fit.py
+          TCF_TEST_COMPENSATE="$RUNNER_TEMP/test_compensate" python tests/test_fit.py
           python tests/test_ui_server.py
           TCF_TEST_COMPENSATE="$RUNNER_TEMP/test_compensate" python tests/e2e_mock.py
 
@@ -131,11 +131,12 @@ jobs:
       - name: Python のテスト
         shell: pwsh
         run: |
+          # test_fit は C++ の補正(test_compensate --replay)と Python の補正が一致するかも確かめる
+          $env:TCF_TEST_COMPENSATE = "$env:RUNNER_TEMP\msvc\test_compensate.exe"
           foreach ($t in "test_common", "test_consistency", "test_fit", "test_ui_server") {
             python "tests\$t.py"
             if ($LASTEXITCODE) { throw "$t が失敗しました" }
           }
-          $env:TCF_TEST_COMPENSATE = "$env:RUNNER_TEMP\msvc\test_compensate.exe"
           python tests\e2e_mock.py
           if ($LASTEXITCODE) { throw "e2e_mock が失敗しました" }
 

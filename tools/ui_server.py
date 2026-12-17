@@ -30,7 +30,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit  # noqa: E402
-from tcf_common import (HANDS, RAW_RING_VERSION, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
+from tcf_common import (HANDS, RAW_DRIFT_VERSION, RAW_RING_VERSION, RawShm, cancel_resume, config_dir, drop_hand_rows,  # noqa: E402
                         drop_phase_rows, get_enabled as _get_enabled, pause_enabled, resume_enabled, save_phase_rows,
                         set_enabled as _set_enabled)
 
@@ -53,6 +53,8 @@ STEP_ORDER = ["pull", "circle0", "circle1", "hold"]
 COUNTDOWN = 3.0
 MIN_GUIDED = 3  # 手順4で、停止を押したときにそこまでを保存するのに要る向きの数(fit_ring が要る数)
 MOCK_POS_K = 0.8  # 擬似コントローラーの位置依存の強さ
+# 擬似コントローラーの中心のデッドゾーン(実機の Touch Plus と同じく拡大し直さない)。既定は無し。画面を試すとき用
+MOCK_DZ = float(os.environ.get("TCF_MOCK_DZ", "0") or 0)
 RATE = 90.0
 # pull でスティックに触れていたとみなす、静止時の中心からの距離と、その割合。
 # ずれは握り込みを含めて 0.2 程度を想定(gen_synth.py と README の sat 例)。実機でそれより大きいなら広げること
@@ -93,6 +95,23 @@ def table_offsets(hand):
         elif k == "off_y":
             oy = [float(v) for v in rest]
     return (ox, oy) if ox and oy else None
+
+
+def table_drift(hand):
+    """適用済み table.txt の dz / drift_* と sat(fit.DriftState に渡せる形)。drift_* が無ければ None"""
+    b = fit.read_existing(str(TABLE_PATH)).get(hand) or []
+    vals = {line.split()[0]: [float(v) for v in line.split()[1:]] for line in b if line.split()[0] != "hand"}
+    if "drift_x" not in vals or "drift_y" not in vals:
+        return None
+    ring = None
+    if all(k in vals for k in ("drift_ring", "drift_ring_x", "drift_ring_y")):
+        r, dirs, bins = vals["drift_ring"][0], int(vals["drift_ring"][1]), len(vals["drift_x"])
+        ring = {"r": r, **{k: [vals["drift_ring_" + k][i * bins:(i + 1) * bins] for i in range(dirs)] for k in "xy"}}
+    zone = None
+    if "sat" in vals:
+        zone = dict(zip(("dx", "dy", "c", "lo", "hi", "qo", "mid"), vals["sat"]))
+        zone.setdefault("mid", (zone["lo"] + zone["hi"]) / 2)
+    return {"dz": vals.get("dz", [0.0])[0], "x": vals["drift_x"], "y": vals["drift_y"], "ring": ring}, zone
 
 
 def table_ring(hand):
@@ -375,14 +394,16 @@ class VrReader(Reader):
 class MockReader(Reader):
     """実機なしで全体を試すための擬似コントローラーと擬似ドライバー。
     ずれは 0.10 t^2 / -0.06 t (右手は符号反転)に、倒した位置で (1 + MOCK_POS_K·x) 倍になる位置依存を掛けたもの。
-    適用済みテーブルがあれば、ドライバーと同じように引き算する(ring も。握り込みのデッドゾーンは模擬しない)"""
+    TCF_MOCK_DZ を与えると、コントローラー側の中心のデッドゾーンも模擬する。
+    適用済みテーブルがあれば、ドライバーと同じように補正する。版 4 以降で drift_* 行があれば fit.DriftState
+    (握り込みも含めて C++ と同じ)、それ以外は off と ring の引き算(握り込みのデッドゾーンは模擬しない)"""
 
     def __init__(self, recorder_getter):
         super().__init__()
         self.vr_ok = True
         self.recorder_getter = recorder_getter
         # e2e で古いドライバーを模擬する(既定は ring を読める版)
-        self.driver_version = int(os.environ.get("TCF_MOCK_DRIVER_VERSION", RAW_RING_VERSION))
+        self.driver_version = int(os.environ.get("TCF_MOCK_DRIVER_VERSION", RAW_DRIFT_VERSION))
         self.t0 = time.time()
         self._cache = {}
         threading.Thread(target=self.loop, daemon=True).start()
@@ -391,18 +412,25 @@ class MockReader(Reader):
         k = (1.0 if hand == "left" else -1.0) * (1 + MOCK_POS_K * sx)
         return k * 0.10 * t * t, k * -0.06 * t
 
-    def driver_offset(self, hand, t, rx, ry):
+    def driver_correct(self, hand, t, rx, ry):
+        """ドライバーと同じ補正をかけた値 (x, y)。補正オフやテーブルが無ければ生の値のまま"""
         if not get_enabled():
-            return 0.0, 0.0
+            return rx, ry
         mt = TABLE_PATH.stat().st_mtime if TABLE_PATH.exists() else None
         if self._cache.get("mt") != mt:
-            self._cache = {"mt": mt, **{h: (table_offsets(h), table_ring(h)) for h in HANDS}}
-        off, ring = self._cache.get(hand, (None, None))
+            self._cache = {"mt": mt}
+            for h in HANDS:
+                drift = table_drift(h) if self.driver_version >= RAW_DRIFT_VERSION else None
+                # 新しい補正は握り込みの状態を持つので、テーブルが変わったときだけ作り直す
+                self._cache[h] = (table_offsets(h), table_ring(h), fit.DriftState(*drift) if drift else None)
+        off, ring, state = self._cache.get(hand, (None, None, None))
+        if state:
+            return state.step(t, rx, ry)
         if not off:
-            return 0.0, 0.0
+            return rx, ry
         sx, sy = lerp_table(off[0], t), lerp_table(off[1], t)
         ex, ey = fit.ring_offset(ring, t, rx - sx, ry - sy)
-        return sx + float(ex), sy + float(ey)
+        return max(-1, min(1, rx - sx - float(ex))), max(-1, min(1, ry - sy - float(ey)))
 
     def loop(self):
         while True:
@@ -429,11 +457,12 @@ class MockReader(Reader):
                 dx, dy = self.true_drift(hand, t, sx)
                 rx, ry = sx + dx, sy + dy
                 r = math.hypot(rx, ry)
-                if r > 1:  # 実機と同じく半径1の円で頭打ち
+                if r < MOCK_DZ:  # コントローラー側の中心のデッドゾーン(拡大し直さない)
+                    rx, ry = 0.0, 0.0
+                elif r > 1:  # 実機と同じく半径1の円で頭打ち
                     rx, ry = rx / r, ry / r
-                ox, oy = self.driver_offset(hand, t, rx, ry)
-                self.latest[hand] = {"connected": True, "trigger": t,
-                                     "x": max(-1, min(1, rx - ox)), "y": max(-1, min(1, ry - oy)),
+                cx, cy = self.driver_correct(hand, t, rx, ry)
+                self.latest[hand] = {"connected": True, "trigger": t, "x": cx, "y": cy,
                                      "raw_x": rx, "raw_y": ry, "raw_trigger": t, "raw_ok": True}
             time.sleep(1 / RATE)
 
@@ -704,19 +733,30 @@ def api_post(path, body):
             except ValueError as e:
                 return {"error": str(e)}, 400
         res = {"before_max": d["before_max"], "after_max": d["after_max"], "samples": d["samples"], "tilt": None,
-               "hold": None, "warning": None}
+               "hold": None, "warning": None, "drift": None}
+        g = d["drift_fit"]
+        cmax, hmed, hmax = g["residual"]
+        res["drift"] = {"dz": d["dz"], "written": d["drift"] is not None, "ring": g["ring"] is not None,
+                        "center_max": cmax, "hold_median": hmed, "hold_max": hmax,
+                        "driver_ready": ver is None or ver >= RAW_DRIFT_VERSION}
+        if res["drift"]["written"] and res["drift"]["driver_ready"]:
+            res["after_max"] = cmax  # 画面に出す「補正後」は、ドライバーが実際にかける新しい補正のもの
         hd = d.get("hold")
         if hd:
             res["hold"] = {"segments": hd["segments"], "dropped": hd["dropped"], "note": hd["note"],
                            "ring_max": hd["ring"]["max"] if hd["ring"] else None, "written": d["ring"] is not None,
                            "before": hd["before"], "after": hd["after"]}
         warnings = []
-        if hd and hd["skipped"]:
-            warnings.append("動いているドライバーが古く位置依存の補正を読めないので、その分は入れずに保存しました。"
+        if hd and hd["skipped"] or old_driver:
+            warnings.append("動いているドライバーが古く、位置依存の補正と、デッドゾーンと端の頭打ちを入れた新しい補正を"
+                            "読めないので、その分は入れずに保存しました。"
                             "ドライバーを更新して SteamVR を再起動してから、もう一度保存してください")
+        elif ver is not None and ver < RAW_DRIFT_VERSION:
+            warnings.append("新しい補正(デッドゾーンと端の頭打ちを入れた補正)もテーブルに書きましたが、動いているドライバーは"
+                            "まだ使えません(前と同じ補正のままです)。ドライバーを更新して SteamVR を再起動すると効きます")
         if d.get("ring_stripped"):
             names = "・".join("左手" if h == "left" else "右手" for h in d["ring_stripped"])
-            warnings.append(f"動いているドライバーが古いので、{names}のテーブルからも位置依存の補正を外しました"
+            warnings.append(f"動いているドライバーが古いので、{names}のテーブルからも位置依存の補正と新しい補正の行を外しました"
                             "(残すと古いドライバーはテーブル全体を読めず、両手とも補正が止まります)。"
                             f"ドライバーを更新したら、{names}ももう一度保存してください")
         res["warning"] = " ".join(warnings) or None

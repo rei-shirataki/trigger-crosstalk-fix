@@ -1862,7 +1862,11 @@
     if (r.warning) { showToast(r.warning); return; }
     const tilt = !r.tilt ? '' : !r.tilt.ok ? '。位置依存あり、補正は完全には効きません'
       : r.tilt.decided === false ? '。位置依存は判定できませんでした' : '';
-    const hold = !r.hold ? '' : r.hold.written ? `。位置依存の補正も入れました(倒した位置のずれ ${r.hold.before.toFixed(3)} → ${r.hold.after.toFixed(3)})`
+    // 新しい補正(デッドゾーンと端の頭打ちを入れた補正。ドライバー版 4 以降)を書いたときは、そちらの結果を出す
+    const dr = r.drift && r.drift.written && r.drift.driver_ready ? r.drift : null;
+    const hold = dr ? (dr.dz > 0 ? `。コントローラーのデッドゾーン ${dr.dz.toFixed(2)} を考えて補正します` : '')
+        + (dr.hold_median === null ? '' : `(手順4の位置での残り ${dr.hold_median.toFixed(3)}${dr.ring ? '、向きごとの違いも補正' : ''})`)
+      : !r.hold ? '' : r.hold.written ? `。位置依存の補正も入れました(倒した位置のずれ ${r.hold.before.toFixed(3)} → ${r.hold.after.toFixed(3)})`
       : r.hold.ring_max !== null ? '。手順4では位置依存は見つかりませんでした' : `。手順4は使えませんでした: ${r.hold.note}`;
     showToast(`${profiles[hand].label}のテーブルを保存しました。ずれ ${r.before_max.toFixed(3)} → ${r.after_max.toFixed(3)}${tilt}${hold}`);
   }

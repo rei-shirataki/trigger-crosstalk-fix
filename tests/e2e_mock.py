@@ -39,7 +39,7 @@ def post(path, body, headers=None):
     req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", **(headers or {})})
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:
         return e.code, json.load(e)
@@ -286,6 +286,23 @@ try:
     else:
         print("skip: TCF_TEST_COMPENSATE が無いので C++ コアでの読み込みは確かめない")
     check(any(l.startswith("ring ") for l in tbl.read_text(encoding="utf-8").splitlines()), "table.txt に ring 行が入る")
+    check(any(l.startswith("drift_x ") for l in tbl.read_text(encoding="utf-8").splitlines()),
+          "table.txt に新しい補正の行 (drift_x) も入る")
+    check(r["drift"] and r["drift"]["written"] and r["drift"]["driver_ready"], f"適用の結果に新しい補正の情報が入る: {r['drift']}")
+
+    # ring は読めるが新しい補正を使えないドライバー(shm version 3): 行は書き、まだ効かないことを伝える
+    mid = start_server(PORT + 2, {"TCF_MOCK_DRIVER_VERSION": "3"}, "server_v3.log")
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT + 2}/api/apply", data=json.dumps({"hand": "left"}).encode(),
+                                     method="POST", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            r3 = json.load(resp)
+        lines = tbl.read_text(encoding="utf-8").splitlines()
+        check(r3.get("warning") and "まだ使えません" in r3["warning"] and any(l.startswith("drift_x") for l in lines)
+              and any(l.startswith("ring ") for l in lines),
+              f"版 3 のドライバーには新しい補正の行も書き、まだ効かないと伝える: {r3.get('warning')}")
+    finally:
+        stop(mid)
 
     # ring を読めない古いドライバー(shm version 2)が動いているときは、ring 行を書かずに保存して警告する
     old = start_server(PORT + 1, {"TCF_MOCK_DRIVER_VERSION": "2"}, "server_old.log")
@@ -293,12 +310,13 @@ try:
         old_base = f"http://127.0.0.1:{PORT + 1}"
         req = urllib.request.Request(old_base + "/api/apply", data=json.dumps({"hand": "left"}).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             r = json.load(resp)
         lines = tbl.read_text(encoding="utf-8").splitlines()
         check(r.get("warning") and "古く" in r["warning"] and not any(l.startswith("ring") for l in lines)
+              and not any(l.split()[0] in ("dz", "drift_x", "drift_y") for l in lines)
               and any(l.startswith("off_x") for l in lines),
-              f"古いドライバーには ring 行を書かずに保存し、警告する: {r.get('warning')}")
+              f"古いドライバーには ring 行も新しい補正の行も書かずに保存し、警告する: {r.get('warning')}")
     finally:
         stop(old)
 

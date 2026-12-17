@@ -78,6 +78,27 @@ BINS_MIN, BINS_MAX = 2, 1024  # compensate.hpp の parse_tables と同じ
 # (ドライバーが受け取る補正前の値は、SteamVR が半径1で頭打ちさせる前の値なので、1 を少し超えることがある)
 CSV_TRIGGER_RANGE = (-0.1, 1.1)
 CSV_STICK_MAX = 2.0
+# --- デッドゾーンと頭打ちを入れたモデル(table.txt の dz / drift_* 行。compensate.hpp の correct_drift と同じ) ---
+# コントローラーは、中心から半径 dz 未満の値を 0 にしてから(拡大し直さない)送ってくることがある。
+# そのとき中心で引いたずれは |ずれ| が dz を超えるまで 0 のままで、超えた瞬間に dz へ跳ぶ。
+# 生の値 = 半径1で頭打ち(デッドゾーン(本当の位置 + ずれ)) とみなし、本当の位置を逆に解く
+DRIFT_ZERO = 1e-6        # これ以下の生の値はデッドゾーンの中(compensate.hpp の kDriftZero)
+DRIFT_RIM_START = 0.9    # 生の値がこれより外では、端で頭打ちして消えた分を足していく(kDriftRimStart)
+DZ_MAX = 0.3             # dz 行に書ける上限(kMaxDeadzone)
+DZ_DETECT_MIN = 0.03     # 0 でない値の最小がこれ未満なら、デッドゾーンは無いとみなす
+DZ_ZEROS_MIN = 20        # デッドゾーンありと言うのに要る、ちょうど 0 のサンプル数
+DZ_EDGE_MIN = 5          # 境目(最小から DZ_EDGE_WIDTH まで)に要るサンプル数。中心を素早く通っただけの値を境目と取り違えない
+DZ_EDGE_WIDTH = 0.02
+DRIFT_KNOTS = 8          # ずれの曲線の節点の数(t = 1/8, 2/8, ..., 1。t=0 では 0)
+DRIFT_SMOOTH = 20.0      # 曲線のなめらかさの重み(サンプル何個分か)。手順4だけで決まる区間が波打たないように
+DRIFT_GAIN_REG = 2.0     # 向きごとの倍率を 1 に寄せる重み(サンプル何個分か)。端で頭打ちして決まらない成分を勝手に動かさない
+DRIFT_HUBER = 0.03       # これより大きく外れたサンプルは重みを下げる
+DRIFT_GAP = 90           # 測った向きのあいだがこれ(度)より空いていたら、間は倍率 1(中心と同じ)とみなす
+# 向きごとの倍率(drift_ring 行)は、往復を1つずつ抜いて合わせ、抜いた往復の誤差がこれだけ減るときだけ書く。
+# 各向き1往復だと、向きごとの違いは隣の向きから予測できず、入れるとかえって悪くなることがある(実機の記録で確認)
+DRIFT_RING_CV_MIN = 4       # 確かめるのに要る往復の数
+DRIFT_RING_CV_GAIN = 0.9    # 抜いた往復の誤差の中央値が、倍率なしのこの倍未満
+DRIFT_RING_CV_ABS = 0.002   # かつ、これ以上減る
 
 
 def fit_sat(x, y, bx, by):
@@ -741,6 +762,318 @@ def ring_residual(segs, ox, oy, ring):
     return before, after
 
 
+def detect_deadzone(arrays):
+    """記録 (N,3) の並びから、コントローラー側の中心のデッドゾーンの半径を見つける。無ければ 0。
+    ちょうど 0 の値が十分にあり、0 でない値が全部 dz 以上(0 と dz のあいだが空)ならデッドゾーンがある"""
+    a = np.concatenate([np.asarray(v, dtype=float) for v in arrays if len(v)]) if arrays else np.zeros((0, 3))
+    if not len(a):
+        return 0.0
+    r = np.hypot(a[:, 1], a[:, 2])
+    zero = r <= DRIFT_ZERO
+    nz = r[~zero]
+    if zero.sum() < DZ_ZEROS_MIN or not len(nz):
+        return 0.0
+    m = float(nz.min())
+    # 上限より大きい「最小」は、デッドゾーンではなく端の円などで中心を通らなかっただけ
+    if m < DZ_DETECT_MIN or m > DZ_MAX or (nz <= m + DZ_EDGE_WIDTH).sum() < DZ_EDGE_MIN:
+        return 0.0
+    # 記録は小数5桁。境目ちょうどの値も 0 にしないよう、少し内側に取る
+    return math.floor(m * 1000) / 1000
+
+
+def clip_unit(z):
+    """半径1の円で頭打ちさせる。z は x + iy(配列でも数でもよい)"""
+    z = np.asarray(z, dtype=complex)
+    r = np.abs(z)
+    return np.where(r > 1, z / np.maximum(r, 1e-12), z)
+
+
+def invert_drift(dz, d, obs):
+    """生の値 obs と、そのときの全体のずれ d(どちらも x + iy)から、本当の位置を推定する
+    (デッドゾーンをかけ直す前。compensate.hpp の invert_drift と同じ)。
+    - obs が 0: 本当の位置 + d はデッドゾーンの円の中。その中で一番中心に近い位置を取る
+    - 端の近く: 外へ押し出された分は頭打ちで消えている。生の値の半径を、端で「本当の位置も端」になるよう伸ばす。
+      DRIFT_RIM_START より内側は伸ばさないので、途中まで倒した位置はそのまま引くだけ"""
+    r = abs(obs)
+    if r <= DRIFT_ZERO:
+        m = abs(d)
+        return 0j if m <= dz else -d * ((m - dz) / m)
+    u = obs / r
+    rr = min(r, 1.0)
+    if rr > DRIFT_RIM_START:
+        ud = (u.conjugate() * d).real
+        s = max(1.0, ud + math.sqrt(max(ud * ud - abs(d) ** 2 + 1.0, 0.0)))
+        rr += (s - 1.0) * (rr - DRIFT_RIM_START) / (1.0 - DRIFT_RIM_START)
+    return rr * u - d
+
+
+def finish_drift(dz, v):
+    """推定した本当の位置に、元のスティックと同じデッドゾーンをかけ直し、半径1と [-1,1] に収める"""
+    r = abs(v)
+    if r < dz:
+        return 0.0, 0.0
+    if r > 1:
+        v = v / r
+    return float(np.clip(v.real, -1, 1)), float(np.clip(v.imag, -1, 1))
+
+
+class DriftState:
+    """dz / drift_* 行の補正を1サンプルずつ行う(compensate.hpp の correct_drift と SatState と同じ)。
+    drift: {"dz", "x", "y", "ring"}(ring は ring_offset に渡せる形か None)、zone: 握り込みの sat か None"""
+
+    def __init__(self, drift, zone=None):
+        self.dz = float(drift["dz"])
+        self.D = np.asarray(drift["x"], dtype=float) + 1j * np.asarray(drift["y"], dtype=float)
+        self.c = np.linspace(0.0, 1.0, len(self.D))
+        self.ring, self.zone = drift.get("ring"), zone
+        self.active, self.a, self.s = False, 0j, 0.0
+
+    def curve(self, t):
+        t = min(max(t, 0.0), 1.0)
+        return complex(np.interp(t, self.c, self.D.real), np.interp(t, self.c, self.D.imag))
+
+    def step(self, t, x, y):
+        obs = complex(x, y)
+        d = self.curve(t)
+        z = self.zone
+        if z:
+            if t >= SAT and not self.active:
+                # 張り付いた瞬間の位置を「デッドゾーンと頭打ちの前」の値で覚える。生の値が 0 でも、
+                # そこからの握り込みの動きを正しく測れるように
+                self.active, self.s = True, 0.0
+                self.a = invert_drift(self.dz, d, obs) + d
+            elif t < SAT_EXIT:
+                self.active = False
+            if self.active:
+                vx, vy = squeeze_dir(z, x, y)
+                n = math.hypot(vx, vy)
+                if n > 1e-6:
+                    if abs(obs) > DRIFT_ZERO:  # 0 のあいだは見えないので、前の量のまま
+                        p = ((x - self.a.real) * vx + (y - self.a.imag) * vy) / n
+                        self.s = min(max(p, 0.0), n)
+                    d += complex(vx, vy) / n * self.s
+        else:
+            self.active = False
+        v = invert_drift(self.dz, d, obs)
+        if self.ring is not None:
+            ex, ey = ring_offset(self.ring, t, v.real, v.imag)
+            v = invert_drift(self.dz, d + complex(float(ex), float(ey)), obs)
+        return finish_drift(self.dz, v)
+
+
+def _hat_basis(t, K):
+    """区分線形の基底 (N,K)。節点は 1/K, 2/K, ..., 1、t=0 では 0"""
+    pos = np.clip(np.asarray(t, dtype=float), 0, 1) * K
+    B = np.zeros((len(pos), K))
+    i = np.minimum(np.floor(pos).astype(int), K - 1)  # pos は区間 [i, i+1] にある
+    f = pos - i
+    lo = i - 1  # 節点 i(t = i/K)の列。i=0 は原点(固定の 0)
+    m = lo >= 0
+    B[np.where(m)[0], lo[m]] += 1 - f[m]
+    B[np.arange(len(pos)), i] += f
+    return B
+
+
+def _group_dirs(segs):
+    """手順4の往復を向きでまとめる(HOLD_SAME_DIR 度以内は同じ向き)。戻り値: (往復ごとの組の番号, 組ごとの角度)"""
+    if not segs:
+        return [], []
+    ang = [math.degrees(math.atan2(s["p"][1], s["p"][0])) % 360 for s in segs]
+    order = sorted(range(len(segs)), key=lambda i: ang[i])
+    groups = []
+    for i in order:
+        if groups and ang[i] - ang[groups[-1][-1]] <= HOLD_SAME_DIR:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    if len(groups) > 1 and ang[groups[0][0]] + 360 - ang[groups[-1][-1]] <= HOLD_SAME_DIR:
+        groups[0] = groups.pop() + groups[0]  # 0° をまたぐ組
+    gid = [0] * len(segs)
+    centers = []
+    for g, members in enumerate(groups):
+        for i in members:
+            gid[i] = g
+        # 平均の向き(0° をまたいでも正しく取れるよう、単位ベクトルで平均する)
+        v = sum(complex(math.cos(math.radians(ang[i])), math.sin(math.radians(ang[i]))) for i in members)
+        centers.append(math.degrees(math.atan2(v.imag, v.real)) % 360)
+    return gid, centers
+
+
+def _interp_gains(ang, g, out_deg):
+    """向き ang(度)の倍率 g を、out_deg の向きへ周期的に補間する。DRIFT_GAP より空いた所には倍率 1 を置く"""
+    pts = sorted(zip(ang, g))
+    if not pts:
+        return np.ones(len(out_deg), dtype=complex)
+    a = [p[0] for p in pts]
+    v = [p[1] for p in pts]
+    fa, fv = [], []
+    for k in range(len(a)):
+        fa.append(a[k])
+        fv.append(v[k])
+        nxt = a[(k + 1) % len(a)] + (360 if k + 1 == len(a) else 0)
+        if nxt - a[k] > DRIFT_GAP:
+            # 空いた所の両側から DRIFT_GAP/2 の位置で 1 に戻す
+            fa += [a[k] + DRIFT_GAP / 2, nxt - DRIFT_GAP / 2]
+            fv += [1 + 0j, 1 + 0j]
+    fa = np.array(fa) % 360
+    fv = np.array(fv)
+    o = np.argsort(fa)
+    fa, fv = fa[o], fv[o]
+    return np.interp(out_deg, fa, fv.real, period=360) + 1j * np.interp(out_deg, fa, fv.imag, period=360)
+
+
+def fit_drift(pull, segs, baseline, dz, bins=33, dirs=RING_DIRS):
+    """本当のずれの曲線 D(t) と、手順4の向きごとの倍率 g(複素数: 大きさが倍率、偏角が回転)を同時に合わせる。
+    - 中心で引いた記録(張り付く手前): 生の値 = 頭打ち(静止時の中心 + D(t))。ただし生の値が 0(デッドゾーンの中)なら
+      「|中心 + D(t)| <= dz」という条件だけを使う(はみ出た分だけを誤差にする)
+    - 手順4の往復: 生の値 = 頭打ち(本当の位置 p + g·D(t))。端で外へ押し出された分は頭打ちで消える
+    D は節点 DRIFT_KNOTS 個の区分線形。なめらかさと「g は 1 に近い」を弱く入れて、記録で決まらない所を落ち着かせる。
+    戻り値: {"dz", "x", "y"(bins 個), "ring"(ring_offset の形か None), "gains": [(度, g)], "nfev"}"""
+    check_bins(bins)
+    K = DRIFT_KNOTS
+    b0 = complex(*baseline)
+    pull = np.asarray(pull, dtype=float)
+    pull = pull[pull[:, 0] < SAT]
+    gid, gang = _group_dirs(segs)
+    G = len(gang)
+    T = [pull[:, 0]]
+    O = [pull[:, 1] + 1j * pull[:, 2]]
+    P = [np.full(len(pull), b0)]
+    GI = [np.full(len(pull), -1)]
+    for s, g in zip(segs, gid):
+        a = s["s"]
+        T.append(a[:, 0])
+        O.append(a[:, 1] + 1j * a[:, 2])
+        P.append(np.full(len(a), complex(*s["p"])))
+        GI.append(np.full(len(a), g))
+    T, O, P, GI = (np.concatenate(v) for v in (T, O, P, GI))
+    B = _hat_basis(T, K)
+    cen = GI < 0
+    zero = cen & (np.abs(O) <= DRIFT_ZERO) & (dz > 0)
+    knots = np.arange(1, K + 1) / K
+
+    # 初期値: 中心の記録で、ほとんど 0 でない区間はその中央値。ほかは 0
+    z0 = np.zeros(K, dtype=complex)
+    for k, tk in enumerate(knots):
+        m = cen & (np.abs(T - tk) <= 0.5 / K)
+        if m.sum() >= 5 and (~zero[m]).mean() >= 0.9:
+            z0[k] = np.median(O[m][~zero[m]].real) + 1j * np.median(O[m][~zero[m]].imag) - b0
+    x = np.r_[z0.real, z0.imag, np.ones(G), np.zeros(G)]
+
+    def unpack(x):
+        return x[:K] + 1j * x[K:2 * K], x[2 * K:2 * K + G] + 1j * x[2 * K + G:]
+
+    def data_res(x):
+        z, g = unpack(x)
+        D = B @ z
+        gain = np.where(GI >= 0, g[np.maximum(GI, 0)] if G else 1, 1)
+        q = P + gain * D
+        r = clip_unit(q) - O
+        mq = np.abs(q)
+        hinge = np.maximum(mq - dz, 0) * q / np.maximum(mq, 1e-12)
+        return np.where(zero, hinge, r)
+
+    zz = np.r_[0j, np.zeros(K, dtype=complex)]
+
+    def all_res(x, w):
+        z, g = unpack(x)
+        zz[1:] = z
+        sm = math.sqrt(DRIFT_SMOOTH) * (zz[:-2] - 2 * zz[1:-1] + zz[2:])
+        # 倍率の違いを、それで変わるずれの量で測る(サンプル DRIFT_GAIN_REG 個分の重み)
+        gr = math.sqrt(DRIFT_GAIN_REG) * (g - 1) * max(float(np.abs(z).max()), 0.02)
+        r = data_res(x) * w
+        return np.r_[r.real, r.imag, sm.real, sm.imag, gr.real, gr.imag]
+
+    w = np.ones(len(T))
+    mu = 1e-3
+    cost = float((all_res(x, w) ** 2).sum())
+    nfev = 0
+    for it in range(60):
+        r0 = all_res(x, w)
+        J = np.empty((len(r0), len(x)))
+        for j in range(len(x)):
+            xx = x.copy()
+            xx[j] += 1e-6
+            J[:, j] = (all_res(xx, w) - r0) / 1e-6
+        nfev += len(x) + 1
+        A, gvec = J.T @ J, J.T @ r0
+        improved = False
+        for _ in range(8):
+            dx = np.linalg.solve(A + mu * np.diag(np.diag(A) + 1e-9), -gvec)
+            c1 = float((all_res(x + dx, w) ** 2).sum())
+            if c1 <= cost:
+                x, cost, mu, improved = x + dx, c1, max(mu / 3, 1e-9), True
+                break
+            mu *= 10
+        if it >= 4:
+            # 外れたサンプル(指が滑った・記録の乱れ)の重みを下げる
+            a = np.abs(data_res(x))
+            w = 1 / np.sqrt(np.maximum(1, a / DRIFT_HUBER))
+            cost = float((all_res(x, w) ** 2).sum())
+        if not improved or np.abs(dx).max() < 1e-8:
+            if it >= 6:
+                break
+    z, g = unpack(x)
+    c = np.linspace(0, 1, bins)
+    D = _hat_basis(c, K) @ z
+    out = {"dz": float(dz), "x": D.real.tolist(), "y": D.imag.tolist(), "ring": None,
+           "gains": list(zip(gang, g.tolist())), "nfev": nfev}
+    if G and np.abs(g - 1).max() * np.abs(D).max() >= RING_MIN:
+        R = float(np.median([math.hypot(*s["p"]) for s in segs]))
+        go = _interp_gains(gang, g, np.arange(dirs) * 360 / dirs)
+        e = np.outer(go - 1, D)  # 向きごとの追加のずれ (dirs, bins)。ドライバーは w = min(|v|,1)/R を掛ける
+        out["ring"] = {"r": R, "x": e.real.tolist(), "y": e.imag.tolist(), "max": float(np.abs(e).max())}
+    return out
+
+
+def drift_residual(drift, pull, segs, baseline):
+    """新しい補正をかけたあとの残り。中心で引いた記録(張り付く手前)は静止時の中心から、手順4は本当の位置からの差。
+    戻り値: (中心の max, 手順4 の中央値, 手順4 の max)。無い分は None"""
+    def run(a):
+        st = DriftState(drift)  # 張り付く手前だけなので、握り込みは入れない
+        return np.array([complex(*st.step(*row)) for row in a])
+    pull = np.asarray(pull, dtype=float)
+    pull = pull[pull[:, 0] < SAT]
+    cmax = float(np.abs(run(pull) - complex(*baseline)).max()) if len(pull) else None
+    errs = [np.abs(run(s["s"]) - complex(*s["p"])) for s in segs if len(s["s"])]
+    if not errs:
+        return cmax, None, None
+    e = np.concatenate(errs)
+    return cmax, float(np.median(e)), float(e.max())
+
+
+def drift_cv(pull, segs, baseline, dz, bins=33):
+    """往復を1つずつ抜いて fit_drift し、抜いた往復の本当の位置からの差を、向きごとの倍率なし / ありで測る。
+    戻り値: (なしの中央値, ありの中央値)。往復が足りなければ None"""
+    if len(segs) < DRIFT_RING_CV_MIN:
+        return None
+    errs = {False: [], True: []}
+    for i, s in enumerate(segs):
+        if not len(s["s"]):
+            continue
+        g = fit_drift(pull, segs[:i] + segs[i + 1:], baseline, dz, bins)
+        p = complex(*s["p"])
+        for use in (False, True):
+            st = DriftState({**g, "ring": g["ring"] if use else None})
+            errs[use].append(np.abs(np.array([complex(*st.step(*row)) for row in s["s"]]) - p))
+    if not errs[False]:
+        return None
+    return float(np.median(np.concatenate(errs[False]))), float(np.median(np.concatenate(errs[True])))
+
+
+def choose_drift(pull, segs, baseline, dz, bins=33):
+    """fit_drift して、向きごとの倍率を書くかを交差検証で決める。戻り値の "cv" に (なし, あり) の誤差の中央値"""
+    g = fit_drift(pull, segs, baseline, dz, bins)
+    g["cv"] = None
+    g["ring_fitted"] = g["ring"]
+    if g["ring"]:
+        cv = drift_cv(pull, segs, baseline, dz, bins)
+        g["cv"] = cv
+        if cv is None or not (cv[1] < cv[0] * DRIFT_RING_CV_GAIN and cv[0] - cv[1] >= DRIFT_RING_CV_ABS):
+            g["ring"] = None
+    return g
+
+
 def process_hand(data, hand, bins=33, allow_ring=True):
     """1つの手のテーブルを作る。戻り値: (off_x, off_y, 診断, 位置依存の確認結果)。
     位置依存の確認結果は None(円の記録なし/足りない) か tilt_check の戻り値"""
@@ -770,6 +1103,15 @@ def process_hand(data, hand, bins=33, allow_ring=True):
     tilt = None
     if c0 is not None and c1 is not None:
         tilt = tilt_check(c0, c1, d["baseline"], ox, oy, zone=d["sat"], ring=d["ring"])
+    # デッドゾーンと頭打ちを入れた補正(dz / drift_* 行)。上の off / sat / ring 行は、これを読めないドライバー向けに残す。
+    # 張り付き中の握り込みは、新しい補正でも sat 行の向きと幅を使う
+    d["dz"] = detect_deadzone([v for (hh, _), v in data.items() if hh == hand])
+    segs = segment_hold(h)[0] if h is not None else []
+    drift = choose_drift(a, segs, d["baseline"], d["dz"], bins)
+    drift["residual"] = drift_residual(drift, a, segs, d["baseline"])
+    d["drift_fit"] = drift
+    # allow_ring=False(知らない行を読み飛ばせない、ring より前のドライバー)なら書かない
+    d["drift"] = drift if allow_ring else None
     return ox, oy, d, tilt
 
 
@@ -810,7 +1152,7 @@ def read_existing(path):
     return blocks
 
 
-def check_finite_block(ox, oy, zone=None, ring=None):
+def check_finite_block(ox, oy, zone=None, ring=None, drift=None):
     """書く値がすべて有限か。NaN を書くと、ドライバーはテーブル全体を読めない"""
     vals = [np.asarray(ox, dtype=float), np.asarray(oy, dtype=float)]
     if zone:
@@ -818,12 +1160,18 @@ def check_finite_block(ox, oy, zone=None, ring=None):
         vals.append(np.asarray(zone["reach"], dtype=float))
     if ring:
         vals += [np.array([ring["r"]], dtype=float), np.asarray(ring["x"], dtype=float), np.asarray(ring["y"], dtype=float)]
+    if drift:
+        vals += [np.array([drift["dz"]], dtype=float), np.asarray(drift["x"], dtype=float),
+                 np.asarray(drift["y"], dtype=float)]
+        if drift["ring"]:
+            g = drift["ring"]
+            vals += [np.array([g["r"]], dtype=float), np.asarray(g["x"], dtype=float), np.asarray(g["y"], dtype=float)]
     if not all(np.isfinite(v).all() for v in vals):
         raise ValueError("テーブルに NaN / Inf が入りました。記録を確かめて、測定し直してください")
 
 
-def fmt_block(hand, ox, oy, zone=None, ring=None):
-    check_finite_block(ox, oy, zone, ring)
+def fmt_block(hand, ox, oy, zone=None, ring=None, drift=None):
+    check_finite_block(ox, oy, zone, ring, drift)
     n = len(ox)
     out = [f"hand {hand}", f"bins {n}",
            "off_x " + " ".join(f"{v:.5f}" for v in ox),
@@ -835,15 +1183,28 @@ def fmt_block(hand, ox, oy, zone=None, ring=None):
         out.append(f"ring {ring['r']:.4f} {len(ring['x'])}")
         out.append("ring_x " + " ".join(f"{v:.5f}" for row in ring["x"] for v in row))
         out.append("ring_y " + " ".join(f"{v:.5f}" for row in ring["y"] for v in row))
+    if drift:
+        if len(drift["x"]) != n or len(drift["y"]) != n:
+            raise ValueError("drift の要素数が bins と違います")
+        out.append(f"dz {drift['dz']:.4f}")
+        out.append("drift_x " + " ".join(f"{v:.5f}" for v in drift["x"]))
+        out.append("drift_y " + " ".join(f"{v:.5f}" for v in drift["y"]))
+        g = drift["ring"]
+        if g:
+            out.append(f"drift_ring {g['r']:.4f} {len(g['x'])}")
+            out.append("drift_ring_x " + " ".join(f"{v:.5f}" for row in g["x"] for v in row))
+            out.append("drift_ring_y " + " ".join(f"{v:.5f}" for row in g["y"] for v in row))
     return out
 
 
 RING_KEYS = ("ring", "ring_x", "ring_y")
+# デッドゾーンと頭打ちを入れた補正の行。ring より前のドライバーは知らない行があるとテーブル全体を読めないので、ring と一緒に外す
+DRIFT_KEYS = ("dz", "drift_x", "drift_y", "drift_ring", "drift_ring_x", "drift_ring_y")
 
 
 def strip_ring(block):
-    """ブロックから位置依存の分(ring 行)を外す。外したら True も返す"""
-    kept = [line for line in block if line.split()[0] not in RING_KEYS]
+    """ブロックから、ring より前のドライバーが読めない行(ring 行と dz / drift_* 行)を外す。外したら True も返す"""
+    kept = [line for line in block if line.split()[0] not in RING_KEYS + DRIFT_KEYS]
     return kept, len(kept) != len(block)
 
 
@@ -858,8 +1219,8 @@ def write_blocks(path, blocks):
 
 def apply_hand(csv_path, table_path, hand, bins=33, allow_ring=True):
     """samples.csv から hand のテーブルを作り、table_path にその手の分だけ書く(他の手は保つ)。
-    allow_ring=False(動いているドライバーが ring を読めない)なら、位置依存の分(ring 行)は書かない。
-    そのときは反対の手の既存のブロックからも ring 行を外す。古いドライバーは ring 行が1つでもあるとファイル全体を
+    allow_ring=False(動いているドライバーが ring を読めない)なら、位置依存の分(ring 行)と dz / drift_* 行は書かない。
+    そのときは反対の手の既存のブロックからもそれらの行を外す。古いドライバーは知らない行が1つでもあるとファイル全体を
     読めず、両手とも補正が止まるため。外した手は d["ring_stripped"] に入る"""
     data = load(csv_path)
     ox, oy, d, tilt = process_hand(data, hand, bins, allow_ring)
@@ -867,7 +1228,7 @@ def apply_hand(csv_path, table_path, hand, bins=33, allow_ring=True):
     # 読んでから置き換えるまでをロックする。しないと、同時に保存した別のプロセスの反対の手を消す
     with file_lock(table_path):
         blocks = read_existing(table_path)
-        blocks[hand] = fmt_block(hand, ox, oy, d["sat"], d["ring"])
+        blocks[hand] = fmt_block(hand, ox, oy, d["sat"], d["ring"], d["drift"])
         if not allow_ring:
             for h in list(blocks):
                 blocks[h], stripped = strip_ring(blocks[h])
@@ -875,6 +1236,35 @@ def apply_hand(csv_path, table_path, hand, bins=33, allow_ring=True):
                     d["ring_stripped"].append(h)
         write_blocks(table_path, blocks)
     return ox, oy, d, tilt
+
+
+def print_drift(d):
+    """デッドゾーンと頭打ちを入れた補正(新しいドライバーが使う)の説明を出す"""
+    g = d["drift_fit"]
+    D = np.asarray(g["x"]) + 1j * np.asarray(g["y"])
+    print("  [新しい補正] デッドゾーンと端の頭打ちを入れて、本当の位置を逆に解く(ドライバー版 4 以降)")
+    if d["dz"] > 0:
+        print(f"    コントローラー側の中心のデッドゾーン: 半径 {d['dz']:.3f}(この中のずれは 0 として届くので、手順4の記録で補います)")
+    else:
+        print("    コントローラー側の中心のデッドゾーン: 見つかりません")
+    mid = D[len(D) // 2]
+    print(f"    本当のずれ: トリガー半分 ({mid.real:+.3f},{mid.imag:+.3f})  全開 ({D[-1].real:+.3f},{D[-1].imag:+.3f})")
+    if g["gains"]:
+        txt = " ".join(f"{a:.0f}°:{abs(v):.2f}/{math.degrees(np.angle(v)):+.0f}°" for a, v in g["gains"])
+        print(f"    向きごとの倍率/回転: {txt}")
+    if g["ring_fitted"]:
+        cv = g["cv"]
+        how = ("往復が足りず確かめられないので書きません" if cv is None else
+               f"往復を1つずつ抜いて確かめた誤差 倍率なし {cv[0]:.4f} / あり {cv[1]:.4f} → "
+               + ("書きます" if g["ring"] else "減らないので書きません"))
+        print(f"    位置依存の追加のずれ: 最大 {g['ring_fitted']['max']:.4f}(半径 {g['ring_fitted']['r']:.2f})。{how}")
+    cmax, hmed, hmax = g["residual"]
+    msg = f"    補正後の残り: 中心で引いたとき max={cmax:.4f}"
+    if hmed is not None:
+        msg += f"  手順4 中央値={hmed:.4f} max={hmax:.4f}"
+    print(msg)
+    if d["drift"] is None:
+        print("    (動いているドライバーが古いので、この行は書きません)")
 
 
 def main():
@@ -903,7 +1293,7 @@ def main():
     for hand in hands:
         try:
             ox, oy, d, tilt = process_hand(data, hand, args.bins)
-            block = fmt_block(hand, ox, oy, d["sat"], d["ring"])
+            block = fmt_block(hand, ox, oy, d["sat"], d["ring"], d["drift"])
         except ValueError as e:
             print(f"[{hand}] 作れませんでした: {e}")
             continue
@@ -934,6 +1324,7 @@ def main():
                 state = "テーブルに書きます" if d["ring"] else f"{RING_MIN} 未満なので書きません"
                 print(f"  位置依存の追加のずれ: 最大 {hd['ring']['max']:.4f}(半径 {hd['ring']['r']:.2f})→ {state}")
                 print(f"  倒した位置での残り  テーブルだけ max={hd['before']:.4f} → 位置依存の分も引くと max={hd['after']:.4f}")
+        print_drift(d)
         blocks[hand] = block
 
     if not blocks:

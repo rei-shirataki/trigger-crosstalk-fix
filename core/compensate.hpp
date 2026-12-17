@@ -11,6 +11,9 @@
 //   ring 0.55 8                                 (省略可。位置依存の追加のずれ。半径 R と方向の数 A)
 //   ring_x ...  (A×bins 個。方向 a のトリガー i が a*bins+i 番目)
 //   ring_y ...
+//   dz 0.100                                    (省略可。以下はデッドゾーンと頭打ちを入れた補正。ドライバー版 4 以降)
+//   drift_x ...   drift_y ...                   (bins 個。本当のずれの曲線)
+//   drift_ring 1.0 8   drift_ring_x ...  drift_ring_y ...   (省略可。ring と同じ形で、drift_* に対する位置依存)
 //   hand right
 //   ...
 //
@@ -52,6 +55,20 @@
 // 張り付き中は、デッドゾーンで戻した位置に対してトリガー 1.0 の E を引く。
 // テーブルで引く前の生の位置で引かないのは、中心で握り込んだだけのずれ(最大 0.5 近く)を「倒した」と取り違えるため。
 //
+// drift_x / drift_y があれば、上の off / sat の引き算・reach・ring は使わず、次の補正をする(correct_drift)。
+// コントローラーは、中心から半径 dz 未満の値を 0 にしてから(拡大し直さない)送ってくることがあり、送る値は半径1で頭打ちする:
+//   生の値 = 頭打ち(デッドゾーン(本当の位置 v + ずれ d))
+// そのため「生の値 - ずれ」では、中心では生の値が 0 の間も引いてしまい(逆向きに動く)、倒した位置ではデッドゾーンに
+// 隠れていた分を引き足りず、端では頭打ちで消えた外向きのずれまで引く(端まで届かない)。そこで v を逆に解く(invert_drift):
+//   - 生の値が 0: v + d はデッドゾーンの円の中。その中で一番中心に近い v を取る
+//   - 生の値の半径が kDriftRimStart より外: 外へ押し出された分は頭打ちで消えている。端に当たっているとき v も端にあるよう、
+//     生の値の半径を端に向けて伸ばしてから引く(内側は伸ばさない。値は連続で跳ばない)
+//   - それ以外: v = 生の値 - d
+// 最後に、元のスティックと同じデッドゾーン dz をかけ直し、半径1に収める。d は drift_* をトリガー深さで補間したもの。
+// drift_ring があれば、一度解いた v の向きと |v| で ring と同じように追加のずれを足して、もう一度解く。
+// 張り付き中の握り込みは sat 行の向きと幅で、張り付いた瞬間からの動きを引く(上と同じ)。ただし覚える位置は、
+// 生の値ではなく「デッドゾーンと頭打ちの前」の推定値(v + d)。生の値が 0 の間は、引く量を前の値のまま保つ。
+//
 // 未知のキーの行は読み飛ばす。新しい fit.py が書いた行で、古いドライバーがテーブル全体を捨てないようにするため。
 // 知っているキーの行は厳しく読む。数として読めない語・余った語・NaN / Inf・桁外れの値が1つでもあれば、
 // テーブル全体を失敗にする(ドライバーは前に読めたテーブルを使い続ける)。宣言した手には bins / off_x / off_y が要る。
@@ -79,6 +96,9 @@ constexpr float kSqueezeRimEdge = 0.9f; // これより外で、握り込みの�
 constexpr float kSqueezeRimFull = 0.97f;  // これより外では外向きの成分を全部除く(端で頭打ちしている)
 // テーブルに書ける値の絶対値の上限。スティックは [-1,1] なので、ずれ量がこれを超えるのは壊れたファイル
 constexpr float kMaxAbsValue = 2.0f;
+constexpr float kDriftZero = 1e-6f;     // 生の値の半径がこれ以下ならデッドゾーンの中
+constexpr float kDriftRimStart = 0.9f;  // 生の値の半径がこれより外で、端で頭打ちして消えた分を足していく
+constexpr float kMaxDeadzone = 0.3f;    // dz 行の上限
 
 struct SatZone {
   bool valid = false;
@@ -124,7 +144,12 @@ struct HandTable {
   std::vector<float> off_y;
   SatZone sat;
   Ring ring;
+  // デッドゾーンと頭打ちを入れた補正(dz / drift_* 行)。drift_x が空なら使わない
+  float dz = 0;
+  std::vector<float> drift_x, drift_y;
+  Ring dring;
   bool valid() const { return off_x.size() >= 2 && off_x.size() == off_y.size(); }
+  bool has_drift() const { return !drift_x.empty() && drift_x.size() == off_x.size() && drift_y.size() == off_x.size(); }
 };
 
 struct Tables {
@@ -177,7 +202,8 @@ inline float correct_axis(const std::vector<float>& off, float trigger, float ra
 // 張り付いた瞬間の位置を覚える方式の状態。スティックごとに1つ持つ
 struct SatState {
   bool active = false;
-  float ax = 0, ay = 0;  // 張り付いた瞬間の生の値
+  float ax = 0, ay = 0;  // 張り付いた瞬間の生の値(drift_* の補正では、デッドゾーンと頭打ちの前の推定値)
+  float s = 0;           // drift_* の補正で、いま引いている握り込みの量(生の値が 0 の間は保つ)
 };
 
 // 位置 (x,y) で握り込みによってずれる向きと、その向きに引ける最大量を、1つのベクトル (vx,vy) で返す。
@@ -196,6 +222,90 @@ inline void squeeze_dir(const SatZone& z, float x, float y, float* vx, float* vy
   *vy -= k * out * uy;
 }
 
+// 生の値 (x,y) と全体のずれ (dx,dy) から、本当の位置 (vx,vy) を推定する(デッドゾーンをかけ直す前。冒頭の説明)
+inline void invert_drift(float dz, float dx, float dy, float x, float y, float* vx, float* vy) {
+  const float r = std::hypot(x, y);
+  if (r <= kDriftZero) {
+    const float m = std::hypot(dx, dy);
+    if (m <= dz) {
+      *vx = *vy = 0;
+    } else {
+      const float k = (m - dz) / m;
+      *vx = -dx * k;
+      *vy = -dy * k;
+    }
+    return;
+  }
+  const float ux = x / r, uy = y / r;
+  float rr = std::min(r, 1.0f);
+  if (rr > kDriftRimStart) {
+    const float ud = ux * dx + uy * dy;
+    const float disc = ud * ud - (dx * dx + dy * dy) + 1.0f;
+    const float s = std::max(1.0f, ud + std::sqrt(std::max(disc, 0.0f)));
+    rr += (s - 1.0f) * (rr - kDriftRimStart) / (1.0f - kDriftRimStart);
+  }
+  *vx = rr * ux - dx;
+  *vy = rr * uy - dy;
+}
+
+// デッドゾーン dz をかけ直し、半径1と [-1,1] に収める
+inline void finish_drift(float dz, float vx, float vy, float* ox, float* oy) {
+  const float r = std::hypot(vx, vy);
+  if (r < dz) {
+    *ox = *oy = 0;
+    return;
+  }
+  if (r > 1.0f) {
+    vx /= r;
+    vy /= r;
+  }
+  *ox = clampf(vx, -1.0f, 1.0f);
+  *oy = clampf(vy, -1.0f, 1.0f);
+}
+
+// drift_* 行の補正(冒頭の説明)。t.has_drift() で、入力が有限のときだけ呼ぶ。st が nullptr なら握り込みは扱わない
+inline void correct_drift(const HandTable& t, float trigger, float x, float y, float* ox, float* oy, SatState* st) {
+  const size_t bins = t.drift_x.size();
+  float dx = lookup(t.drift_x, trigger), dy = lookup(t.drift_y, trigger);
+  if (st) {
+    if (!t.sat.valid) {
+      st->active = false;
+    } else {
+      if (trigger >= kSatTrigger && !st->active) {
+        float vx, vy;
+        invert_drift(t.dz, dx, dy, x, y, &vx, &vy);
+        st->active = true;
+        st->ax = vx + dx;
+        st->ay = vy + dy;
+        st->s = 0;
+      } else if (trigger < kSatExit) {
+        st->active = false;
+      }
+      if (st->active) {
+        float qx, qy;
+        squeeze_dir(t.sat, x, y, &qx, &qy);
+        const float n = std::hypot(qx, qy);
+        if (n > 1e-6f) {
+          if (std::hypot(x, y) > kDriftZero) {  // 0 の間は見えないので、前の量のまま
+            const float p = ((x - st->ax) * qx + (y - st->ay) * qy) / n;
+            st->s = clampf(p, 0.0f, n);
+          }
+          dx += st->s * qx / n;
+          dy += st->s * qy / n;
+        }
+      }
+    }
+  }
+  float vx, vy;
+  invert_drift(t.dz, dx, dy, x, y, &vx, &vy);
+  if (t.dring.valid(bins)) {
+    float ex, ey;
+    ring_offset(t.dring, bins, trigger, vx, vy, &ex, &ey);
+    invert_drift(t.dz, dx + ex, dy + ey, x, y, &vx, &vy);
+  }
+  finish_drift(t.dz, vx, vy, ox, oy);
+}
+
 // 2軸まとめての補正。
 // st を渡すと(ドライバー): 張り付いた瞬間の位置を覚えて、そこから握り込みの向きに動いた分を引いてからテーブルで補正する。
 // st が nullptr なら(状態を持たない方式): 張り付き中で sat があればデッドゾーン、それ以外はテーブル。
@@ -205,6 +315,10 @@ inline void correct_xy(const HandTable& t, float trigger, float x, float y, floa
   if (!t.valid() || !std::isfinite(trigger) || !std::isfinite(x) || !std::isfinite(y)) {
     *ox = x;
     *oy = y;
+    return;
+  }
+  if (t.has_drift()) {
+    correct_drift(t, trigger, x, y, ox, oy, st);
     return;
   }
   float sx, sy, ex, ey;
@@ -386,12 +500,36 @@ inline bool parse_tables(const std::string& text, Tables& out, std::string* err 
         return fail("ring は 半径(>0) 方向数(3..360)");
       cur->ring.r = r;
       cur->ring.dirs = static_cast<size_t>(n);
-    } else if (key == "ring_x" || key == "ring_y") {
-      if (!cur) return fail("ring_x/ring_y の前に hand が必要");
+    } else if (key == "ring_x" || key == "ring_y" || key == "drift_ring_x" || key == "drift_ring_y") {
+      if (!cur) return fail(key + " の前に hand が必要");
       std::vector<float> v;
       if (!parse_floats(ls, v)) return fail(key + " に数でない語がある(NaN / Inf も不可)");
       if (!all_within(v, kMaxAbsValue)) return fail(key + " の値が範囲外");
-      (key == "ring_x" ? cur->ring.x : cur->ring.y) = std::move(v);
+      Ring& g = key[0] == 'd' ? cur->dring : cur->ring;
+      (key.back() == 'x' ? g.x : g.y) = std::move(v);
+    } else if (key == "drift_ring") {
+      if (!cur) return fail("drift_ring の前に hand が必要");
+      std::string rt, nt;
+      float r = 0;
+      long n = 0;
+      if (!(ls >> rt >> nt) || !parse_float(rt, &r) || !parse_long(nt, &n) || !rest_empty(ls) || !(r > 0) ||
+          r > kMaxAbsValue || n < 3 || n > 360)
+        return fail("drift_ring は 半径(>0) 方向数(3..360)");
+      cur->dring.r = r;
+      cur->dring.dirs = static_cast<size_t>(n);
+    } else if (key == "drift_x" || key == "drift_y") {
+      if (!cur) return fail(key + " の前に hand が必要");
+      std::vector<float> v;
+      if (!parse_floats(ls, v)) return fail(key + " に数でない語がある(NaN / Inf も不可)");
+      if (!all_within(v, kMaxAbsValue)) return fail(key + " の値が範囲外");
+      (key == "drift_x" ? cur->drift_x : cur->drift_y) = std::move(v);
+    } else if (key == "dz") {
+      if (!cur) return fail("dz の前に hand が必要");
+      std::string tok;
+      float v = 0;
+      if (!(ls >> tok) || !parse_float(tok, &v) || !rest_empty(ls) || !(v >= 0.0f) || v > kMaxDeadzone)
+        return fail("dz は 0〜0.3 の数1つ");
+      cur->dz = v;
     }
     // それ以外の未知のキーは読み飛ばす(冒頭の説明)
   }
@@ -402,6 +540,18 @@ inline bool parse_tables(const std::string& text, Tables& out, std::string* err 
     const Ring& g = h->ring;
     if ((g.dirs || !g.x.empty() || !g.y.empty()) && !g.valid(h->off_x.size())) {
       if (err) *err = hand_name(h) + " の ring の要素数が 方向数×bins と違う";
+      return false;
+    }
+    // drift_* は、どれか1行でもあれば drift_x / drift_y がそろって bins 個要る(片方だけで別の補正にならないよう)
+    const bool any_drift = !h->drift_x.empty() || !h->drift_y.empty() || h->dz != 0 || h->dring.dirs ||
+                           !h->dring.x.empty() || !h->dring.y.empty();
+    if (any_drift && !h->has_drift()) {
+      if (err) *err = hand_name(h) + " の drift_x / drift_y が無いか、要素数が bins と違う";
+      return false;
+    }
+    const Ring& dg = h->dring;
+    if ((dg.dirs || !dg.x.empty() || !dg.y.empty()) && !dg.valid(h->off_x.size())) {
+      if (err) *err = hand_name(h) + " の drift_ring の要素数が 方向数×bins と違う";
       return false;
     }
   }

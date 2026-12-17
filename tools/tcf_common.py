@@ -246,6 +246,7 @@ RAW_FMT = RAW_HEAD_FMT + RAW_HAND_FMT[1:] * 2
 RAW_MAGIC = 0x52434454
 RAW_SEQLOCK_VERSION = 2  # これ以上のドライバーは seq を奇数=書き込み中、偶数=書き終わり として使う
 RAW_RING_VERSION = 3  # これ以上のドライバーは table.txt の ring 行(位置依存の追加のずれ)を読める
+RAW_DRIFT_VERSION = 4  # これ以上のドライバーは table.txt の dz / drift_* 行(デッドゾーンと頭打ちを入れた補正)を使う
 RAW_FRESH_MS = 500  # これより古い値は使わない(SteamVR が止まった、コントローラーが寝た など)
 
 
