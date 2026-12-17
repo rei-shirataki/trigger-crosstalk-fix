@@ -332,24 +332,64 @@ class Reader:
         return dict(self.latest[hand])
 
 
+class ProcessWatch:
+    """プロセスが終わったかを、プロセスのハンドルで調べる(Windows のみ。ほかでは何も分からない)。
+    tasklist は1回 0.25 秒ほどかかり、その間スティックの値が止まって録画に混ざるので、読み取りの合間には使わない。
+    ハンドルを持っている間は PID が使い回されないので、終わったあとに別のプロセスが同じ PID になっても取り違えない"""
+    SYNCHRONIZE = 0x00100000
+
+    def __init__(self, pids):
+        self.handles = []
+        if os.name != "nt" or not pids:
+            return
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k.WaitForSingleObject.restype = wintypes.DWORD
+        k.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        k.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self._k = k
+        for pid in pids:
+            h = k.OpenProcess(self.SYNCHRONIZE, False, pid)
+            if h:
+                self.handles.append(h)
+
+    def known(self):
+        return bool(self.handles)
+
+    def _exited(self, h):
+        return self._k.WaitForSingleObject(h, 0) == 0  # WAIT_OBJECT_0: 終わっている
+
+    def any_exited(self):
+        return any(self._exited(h) for h in self.handles)
+
+    def all_exited(self):
+        return all(self._exited(h) for h in self.handles)
+
+    def close(self):
+        for h in self.handles:
+            self._k.CloseHandle(h)
+        self.handles = []
+
+
 class VrReader(Reader):
     """SteamVR からコントローラーの入力を読む。SteamVR の終了・再起動をまたいでも自分で繋ぎ直す (#31)。
     - Background で繋ぐ。SteamVR が起動していなければ init が失敗するので、起動されるまで待つ
     - VREvent_Quit を受けたらすぐ切断し、その vrserver が消えるまでは繋ぎ直さない
-    - 繋いだ vrserver が消えていないかを PID で定期的に確かめる"""
+    - 繋いだ vrserver のプロセスが終わっていないかを、読むたびに確かめる"""
 
     RETRY_SEC = 2.0          # SteamVR が無いときに繋ぎ直す間隔
-    CHECK_SEC = 2.0          # 繋いだ vrserver がまだ居るかを確かめる間隔
     QUIT_WAIT_SEC = 30.0     # Quit のあと vrserver が消えるのを待つ上限
-    QUIT_UNKNOWN_SEC = 5.0   # Quit を受けた vrserver の PID が分からないときに待つ時間
+    QUIT_UNKNOWN_SEC = 5.0   # Quit を受けた vrserver のプロセスが分からないときに待つ時間
 
     def __init__(self, stick_axis=0, trigger_axis=1, start=True):
         super().__init__()
         self.stick_axis, self.trigger_axis = stick_axis, trigger_axis
         self.vrs = None
-        self.pids = None        # 繋いだときの vrserver の PID。調べられなければ None
-        self.next_check = 0.0
-        self.wait_gone = None   # Quit を受けた vrserver の PID(分からなければ空)。None なら待っていない
+        self.watch = None       # 繋いだ vrserver の ProcessWatch
+        self.quit_watch = None  # Quit を受けた vrserver の ProcessWatch。これが終わるまで繋ぎ直さない
         self.wait_until = 0.0
         if start:
             threading.Thread(target=self.loop, daemon=True).start()
@@ -368,7 +408,9 @@ class VrReader(Reader):
     def drop(self, openvr, message):
         """切断して、値を「未接続」にする。古い値を接続中のまま残すと、止まった値を録画できてしまう"""
         self.vrs = None
-        self.pids = None
+        if self.watch is not None:
+            self.watch.close()
+            self.watch = None
         self.vr_ok = False
         self.message = message
         self.latest = {h: self.disconnected() for h in HANDS}
@@ -381,12 +423,13 @@ class VrReader(Reader):
         """繋ぐ・確かめる・読むを1回ぶん行い、次に呼ぶまで待つ秒数を返す"""
         now = time.monotonic()
         if self.vrs is None:
-            if self.wait_gone is not None:
+            if self.quit_watch is not None:
                 # 終了中の vrserver に繋ぎ直すと、すぐ消える相手に繋いだまま気づけなくなる
-                cur = vrserver_pids() if self.wait_gone else None
-                if now < self.wait_until and (cur is None or self.wait_gone & cur):
+                w = self.quit_watch
+                if now < self.wait_until and not (w.known() and w.all_exited()):
                     return 0.5
-                self.wait_gone = None
+                w.close()
+                self.quit_watch = None
             try:
                 # Other だと、SteamVR が起動していないとき vrserver を自分で起動してしまう。
                 # その vrserver は利用者があとから SteamVR を起動すると消え、こちらは消えた相手に繋いだまま残る
@@ -395,8 +438,7 @@ class VrReader(Reader):
             except Exception as e:  # SteamVR 未起動など
                 self.drop(openvr, f"SteamVR に接続できません。SteamVR を起動してください ({type(e).__name__} {e})")
                 return self.RETRY_SEC
-            self.pids = vrserver_pids()
-            self.next_check = now + self.CHECK_SEC
+            self.watch = ProcessWatch(vrserver_pids())
             self.vr_ok = True
             self.message = ""
 
@@ -410,21 +452,15 @@ class VrReader(Reader):
             self.drop(openvr, "SteamVR との接続が切れました。つなぎ直しています")
             return 0.5
         if quit_:
-            self.wait_gone = set(self.pids or ())
-            self.wait_until = now + (self.QUIT_WAIT_SEC if self.wait_gone else self.QUIT_UNKNOWN_SEC)
+            self.quit_watch, self.watch = self.watch, None
+            self.wait_until = now + (self.QUIT_WAIT_SEC if self.quit_watch.known() else self.QUIT_UNKNOWN_SEC)
             self.drop(openvr, "SteamVR が終了しました。SteamVR を起動すると自動でつながります")
             return 0.5
 
         # 消えた vrserver への呼び出しは例外を投げず「未接続」が返るだけなので、例外では切断に気づけない
-        if now >= self.next_check:
-            self.next_check = now + self.CHECK_SEC
-            cur = vrserver_pids()
-            if cur is not None:
-                if not self.pids:
-                    self.pids = cur
-                elif not self.pids <= cur:
-                    self.drop(openvr, "SteamVR との接続が切れました。つなぎ直しています")
-                    return 0.0
+        if self.watch.any_exited():
+            self.drop(openvr, "SteamVR との接続が切れました。つなぎ直しています")
+            return 0.0
 
         for hand in HANDS:
             role = openvr.TrackedControllerRole_LeftHand if hand == "left" else openvr.TrackedControllerRole_RightHand

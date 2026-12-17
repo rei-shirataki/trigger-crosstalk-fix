@@ -324,8 +324,29 @@ class FakeEvent:
     eventType = 0
 
 
+class FakeWatch:
+    """ProcessWatch の代わり。覚えた PID が今の vrserver でなければ終わったとみなす"""
+
+    def __init__(self, pids):
+        self.pids = set(pids or ())
+
+    def known(self):
+        return bool(self.pids)
+
+    def any_exited(self):
+        return any(p != vr.server for p in self.pids)
+
+    def all_exited(self):
+        return all(p != vr.server for p in self.pids)
+
+    def close(self):
+        pass
+
+
 vr = FakeOpenVR()
 us.vrserver_pids = lambda: {vr.server} if vr.server is not None else set()
+us_ProcessWatch = us.ProcessWatch  # 本物は最後に確かめる
+us.ProcessWatch = FakeWatch
 r = us.VrReader(start=False)
 ev = FakeEvent()
 shm = FakeShm()
@@ -359,8 +380,6 @@ r.step(vr, shm, ev)
 check(r.vr_ok and r.get("left")["connected"], "SteamVR を起動し直したら繋がり直す")
 
 # Quit なしで vrserver が入れ替わっても(落ちた・別の vrserver に置き換わった)、PID で気づいて繋ぎ直す
-r.CHECK_SEC = 0.0
-r.next_check = 0.0
 r.step(vr, shm, ev)
 check(r.get("left")["connected"], "vrserver が変わらなければ繋いだまま")
 vr.server = 300
@@ -375,6 +394,19 @@ out = ('"vrserver.exe","51320","Console","1","123,456 K"\n'
 check(us.parse_tasklist_pids(out, "vrserver.exe") == {51320, 51321}, "tasklist の出力から PID を拾う")
 check(us.parse_tasklist_pids("情報: 指定された条件に一致するタスクは実行されていません。\n", "vrserver.exe") == set(),
       "該当なしのときは空")
+
+# 本物の ProcessWatch: 動いているプロセス(自分)は終わっていない、終わったプロセスは終わっている
+if os.name == "nt":
+    import subprocess
+    w = us_ProcessWatch([os.getpid()])
+    check(w.known() and not w.any_exited(), "動いているプロセスは終わっていない")
+    w.close()
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    w = us_ProcessWatch([child.pid])
+    child.wait()
+    check(w.known() and w.all_exited(), "終わったプロセスは終わっている")
+    w.close()
+check(not us_ProcessWatch(None).known(), "PID が分からなければ何も分からない")
 
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)
