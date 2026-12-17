@@ -408,6 +408,19 @@ try:
                            env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
         check(r.returncode == 2 and "SteamVR" not in r.stderr + r.stdout and not (tmpd / "cfg").exists(),
               f"measure.py {' '.join(bad)} は VR に繋ぐ前に引数のエラー ({r.returncode})")
+    # --out のフォルダは記録の前に作る(無いフォルダを指定すると、記録してから保存で落ちて録った分を失っていた)
+    def run_measure(out):
+        return subprocess.run([sys.executable, str(ROOT / "tools" / "measure.py"), "--hand", "left", "--phase", "pull",
+                               "--out", str(out)],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                              env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
+    run_measure(tmpd / "new" / "sub" / "s.csv")  # この先は SteamVR が無いので落ちてよい
+    check((tmpd / "new" / "sub").is_dir(), "measure.py は --out の無いフォルダを、SteamVR に繋ぐ前に作る")
+    (tmpd / "afile").write_text("x", encoding="utf-8")
+    for bad_out in (tmpd / "afile" / "s.csv", tmpd / "new"):
+        r = run_measure(bad_out)
+        check(r.returncode == 2 and "SteamVR" not in r.stderr + r.stdout and "--out" in r.stderr,
+              f"measure.py --out {bad_out.name} は書けないので VR に繋ぐ前にエラー ({r.returncode})")
 finally:
     shutil.rmtree(tmpd, ignore_errors=True)
 

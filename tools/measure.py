@@ -18,7 +18,9 @@ import argparse
 import math
 import os
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tcf_common import RawShm, config_dir, pause_enabled, resume_enabled, save_phase_rows  # noqa: E402
@@ -169,6 +171,16 @@ def main():
         ap.error("--hand と --phase が必要です")
     if args.out is None:
         args.out = str(config_dir() / "samples.csv")
+    # 書き先のフォルダも記録の前に用意して確かめる。記録してから保存で落ちると、録った分がすべて無駄になる
+    out = Path(args.out)
+    if out.is_dir():
+        ap.error(f"--out はファイルを指定してください(フォルダです): {out}")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=out.parent):
+            pass
+    except OSError as e:
+        ap.error(f"--out のフォルダに書けません: {out.parent} ({e})")
 
     if resume_enabled(config_dir()):  # 前回、録画中に終了して補正が止まったままになっていた
         print("前回の録画中に止めた補正をオンに戻しました")
