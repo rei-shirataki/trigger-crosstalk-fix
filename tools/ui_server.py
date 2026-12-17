@@ -13,6 +13,8 @@
 samples.csv, table.txt, enabled.txt を置く。ドライバーは table.txt と enabled.txt を約1秒ごとに読み直す。
 """
 import argparse
+import csv
+import io
 import json
 import math
 import os
@@ -153,15 +155,30 @@ def _read_paths():
     return json.loads(openvr_paths_file().read_text(encoding="utf-8"))
 
 
-def steamvr_running():
+def vrserver_pids():
+    """動いている vrserver.exe の PID の集合。調べられなければ None"""
     if os.name != "nt":
-        return False
+        return None
     try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq vrserver.exe"], capture_output=True, text=True,
-                             timeout=10, creationflags=0x08000000).stdout  # CREATE_NO_WINDOW
-        return "vrserver.exe" in out.lower()
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq vrserver.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=0x08000000).stdout  # CREATE_NO_WINDOW
     except Exception:
-        return False
+        return None
+    return parse_tasklist_pids(out, "vrserver.exe")
+
+
+def parse_tasklist_pids(out, image):
+    # 該当なしのときは「情報: ...」の1行だけが出る(文言は言語で変わる)ので、名前と数字の PID が揃う行だけを拾う
+    pids = set()
+    for row in csv.reader(io.StringIO(out)):
+        if len(row) >= 2 and row[0].lower() == image and row[1].isdigit():
+            pids.add(int(row[1]))
+    return pids
+
+
+def steamvr_running():
+    return bool(vrserver_pids())
 
 
 # 改名前のドライバーのフォルダ名。これが登録されたままだと、新旧の両方が vtable をフックして補正が二重にかかる
@@ -316,10 +333,26 @@ class Reader:
 
 
 class VrReader(Reader):
-    def __init__(self, stick_axis=0, trigger_axis=1):
+    """SteamVR からコントローラーの入力を読む。SteamVR の終了・再起動をまたいでも自分で繋ぎ直す (#31)。
+    - Background で繋ぐ。SteamVR が起動していなければ init が失敗するので、起動されるまで待つ
+    - VREvent_Quit を受けたらすぐ切断し、その vrserver が消えるまでは繋ぎ直さない
+    - 繋いだ vrserver が消えていないかを PID で定期的に確かめる"""
+
+    RETRY_SEC = 2.0          # SteamVR が無いときに繋ぎ直す間隔
+    CHECK_SEC = 2.0          # 繋いだ vrserver がまだ居るかを確かめる間隔
+    QUIT_WAIT_SEC = 30.0     # Quit のあと vrserver が消えるのを待つ上限
+    QUIT_UNKNOWN_SEC = 5.0   # Quit を受けた vrserver の PID が分からないときに待つ時間
+
+    def __init__(self, stick_axis=0, trigger_axis=1, start=True):
         super().__init__()
         self.stick_axis, self.trigger_axis = stick_axis, trigger_axis
-        threading.Thread(target=self.loop, daemon=True).start()
+        self.vrs = None
+        self.pids = None        # 繋いだときの vrserver の PID。調べられなければ None
+        self.next_check = 0.0
+        self.wait_gone = None   # Quit を受けた vrserver の PID(分からなければ空)。None なら待っていない
+        self.wait_until = 0.0
+        if start:
+            threading.Thread(target=self.loop, daemon=True).start()
 
     def loop(self):
         try:
@@ -327,49 +360,94 @@ class VrReader(Reader):
         except ImportError:
             self.message = "pyopenvr が必要です: pip install openvr"
             return
-        vrs = None
         shm = RawShm()
+        ev = openvr.VREvent_t()
         while True:
-            if vrs is None:
-                try:
-                    openvr.init(openvr.VRApplication_Other)
-                    vrs = openvr.VRSystem()
-                    self.vr_ok = True
-                    self.message = ""
-                except Exception as e:  # SteamVR 未起動など
-                    self.vr_ok = False
-                    self.message = f"SteamVR に接続できません。SteamVR を起動してください ({type(e).__name__} {e})"
-                    time.sleep(2.0)
-                    continue
-            for hand in HANDS:
-                role = openvr.TrackedControllerRole_LeftHand if hand == "left" else openvr.TrackedControllerRole_RightHand
-                s = self.disconnected()
-                try:
-                    idx = vrs.getTrackedDeviceIndexForControllerRole(role)
-                    if idx != openvr.k_unTrackedDeviceIndexInvalid and vrs.isTrackedDeviceConnected(idx):
-                        ok, st = vrs.getControllerState(idx)
-                        if ok:
-                            ax = st.rAxis[self.stick_axis]
-                            trig = float(st.rAxis[self.trigger_axis].x)
-                            s = {"connected": True, "trigger": trig, "x": float(ax.x), "y": float(ax.y),
-                                 "raw_x": float(ax.x), "raw_y": float(ax.y), "raw_trigger": trig, "raw_ok": False}
-                            self.driver_version = shm.version()
-                            raw = shm.get(hand)
-                            if raw:
-                                # トリガーも共有メモリの値を使い、スティックと同じ瞬間の組にする
-                                s["raw_x"], s["raw_y"], s["raw_trigger"], s["raw_ok"] = raw[0], raw[1], raw[2], True
-                except Exception:
-                    # SteamVR が終了した。古い値を「接続中」のまま残すと、止まった値を録画できてしまう
-                    vrs = None
-                    self.vr_ok = False
-                    self.latest = {h: self.disconnected() for h in HANDS}
-                    try:
-                        openvr.shutdown()
-                    except Exception:
-                        pass
-                    break
-                self.latest[hand] = s
-            time.sleep(1 / 120)
+            time.sleep(self.step(openvr, shm, ev))
+
+    def drop(self, openvr, message):
+        """切断して、値を「未接続」にする。古い値を接続中のまま残すと、止まった値を録画できてしまう"""
+        self.vrs = None
+        self.pids = None
+        self.vr_ok = False
+        self.message = message
+        self.latest = {h: self.disconnected() for h in HANDS}
+        try:
+            openvr.shutdown()
+        except Exception:
+            pass
+
+    def step(self, openvr, shm, ev):
+        """繋ぐ・確かめる・読むを1回ぶん行い、次に呼ぶまで待つ秒数を返す"""
+        now = time.monotonic()
+        if self.vrs is None:
+            if self.wait_gone is not None:
+                # 終了中の vrserver に繋ぎ直すと、すぐ消える相手に繋いだまま気づけなくなる
+                cur = vrserver_pids() if self.wait_gone else None
+                if now < self.wait_until and (cur is None or self.wait_gone & cur):
+                    return 0.5
+                self.wait_gone = None
+            try:
+                # Other だと、SteamVR が起動していないとき vrserver を自分で起動してしまう。
+                # その vrserver は利用者があとから SteamVR を起動すると消え、こちらは消えた相手に繋いだまま残る
+                openvr.init(openvr.VRApplication_Background)
+                self.vrs = openvr.VRSystem()
+            except Exception as e:  # SteamVR 未起動など
+                self.drop(openvr, f"SteamVR に接続できません。SteamVR を起動してください ({type(e).__name__} {e})")
+                return self.RETRY_SEC
+            self.pids = vrserver_pids()
+            self.next_check = now + self.CHECK_SEC
+            self.vr_ok = True
+            self.message = ""
+
+        # Quit を読まずにいると、SteamVR の終了時に「時間内に終わらなかった」として kill される
+        try:
+            quit_ = False
+            while self.vrs.pollNextEvent(ev):
+                if ev.eventType == openvr.VREvent_Quit:
+                    quit_ = True
+        except Exception:
+            self.drop(openvr, "SteamVR との接続が切れました。つなぎ直しています")
+            return 0.5
+        if quit_:
+            self.wait_gone = set(self.pids or ())
+            self.wait_until = now + (self.QUIT_WAIT_SEC if self.wait_gone else self.QUIT_UNKNOWN_SEC)
+            self.drop(openvr, "SteamVR が終了しました。SteamVR を起動すると自動でつながります")
+            return 0.5
+
+        # 消えた vrserver への呼び出しは例外を投げず「未接続」が返るだけなので、例外では切断に気づけない
+        if now >= self.next_check:
+            self.next_check = now + self.CHECK_SEC
+            cur = vrserver_pids()
+            if cur is not None:
+                if not self.pids:
+                    self.pids = cur
+                elif not self.pids <= cur:
+                    self.drop(openvr, "SteamVR との接続が切れました。つなぎ直しています")
+                    return 0.0
+
+        for hand in HANDS:
+            role = openvr.TrackedControllerRole_LeftHand if hand == "left" else openvr.TrackedControllerRole_RightHand
+            s = self.disconnected()
+            try:
+                idx = self.vrs.getTrackedDeviceIndexForControllerRole(role)
+                if idx != openvr.k_unTrackedDeviceIndexInvalid and self.vrs.isTrackedDeviceConnected(idx):
+                    ok, st = self.vrs.getControllerState(idx)
+                    if ok:
+                        ax = st.rAxis[self.stick_axis]
+                        trig = float(st.rAxis[self.trigger_axis].x)
+                        s = {"connected": True, "trigger": trig, "x": float(ax.x), "y": float(ax.y),
+                             "raw_x": float(ax.x), "raw_y": float(ax.y), "raw_trigger": trig, "raw_ok": False}
+                        self.driver_version = shm.version()
+                        raw = shm.get(hand)
+                        if raw:
+                            # トリガーも共有メモリの値を使い、スティックと同じ瞬間の組にする
+                            s["raw_x"], s["raw_y"], s["raw_trigger"], s["raw_ok"] = raw[0], raw[1], raw[2], True
+            except Exception:
+                self.drop(openvr, "SteamVR との接続が切れました。つなぎ直しています")
+                return 0.5
+            self.latest[hand] = s
+        return 1 / 120
 
 
 class MockReader(Reader):
