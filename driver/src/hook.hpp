@@ -55,7 +55,7 @@ constexpr const wchar_t* kRawShmName = L"TriggerCrosstalkFix_Raw";
 // 旧名 TriggerDriftComp の頭文字のままにしている。値を変えても得るものがなく、UI 側との突き合わせを増やすだけなので
 constexpr uint32_t kRawMagic = 0x52434454;  // "TDCR"
 // 2 から seq を seqlock として使う。1 のときの画面(古い exe)は seq を見ないので、そのまま読める
-constexpr uint32_t kRawVersion = 3;  // 3: table.txt の ring 行を読める(配置は 2 と同じ)
+constexpr uint32_t kRawVersion = 4;  // 3: table.txt の ring 行を読める。4: dz / drift_* 行を使う(配置は 2 と同じ)
 #pragma pack(push, 1)
 struct RawShared {
   uint32_t magic;
