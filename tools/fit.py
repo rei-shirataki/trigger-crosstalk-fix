@@ -273,6 +273,19 @@ def load(path):
     return {k: np.array(v) for k, v in data.items()}
 
 
+def load_many(paths):
+    """複数の記録(別の日に録ったものなど)を読んで1つにまとめる。同じ手・同じ手順はつなげる。
+    手順4はつなげると前後のファイルの往復が1つの往復に混ざりうるので、ファイルごとにも分けて返す。
+    戻り値: (data, holds)。holds[hand] はその手の手順4の記録のリスト(ファイルの順)"""
+    data, holds = {}, {}
+    for path in paths:
+        for k, v in load(path).items():
+            data[k] = np.concatenate([data[k], v]) if k in data else v
+            if k[1] == "hold":
+                holds.setdefault(k[0], []).append(v)
+    return data, holds
+
+
 def check_bins(bins):
     if not isinstance(bins, (int, np.integer)) or not BINS_MIN <= bins <= BINS_MAX:
         raise ValueError(f"bins は {BINS_MIN}〜{BINS_MAX} の整数")
@@ -486,6 +499,16 @@ def segment_hold(a):
             dropped += 1  # 半分以上が頭打ち。この向きは倒しすぎ
             continue
         segs.append({"p": (float(p[0]), float(p[1])), "s": use, "rim": rim})
+    return segs, dropped
+
+
+def segment_holds(parts):
+    """手順4の記録のリスト(ファイルごと)をそれぞれ segment_hold して、往復をまとめる。戻り値は segment_hold と同じ形"""
+    segs, dropped = [], 0
+    for a in parts:
+        s, n = segment_hold(a)
+        segs += s
+        dropped += n
     return segs, dropped
 
 
@@ -1074,21 +1097,24 @@ def choose_drift(pull, segs, baseline, dz, bins=33):
     return g
 
 
-def process_hand(data, hand, bins=33, allow_ring=True):
+def process_hand(data, hand, bins=33, allow_ring=True, holds=None):
     """1つの手のテーブルを作る。戻り値: (off_x, off_y, 診断, 位置依存の確認結果)。
-    位置依存の確認結果は None(円の記録なし/足りない) か tilt_check の戻り値"""
+    位置依存の確認結果は None(円の記録なし/足りない) か tilt_check の戻り値。
+    holds: 手順4の記録をファイルごとに分けたリスト(load_many の戻り値)。None なら data の hold を1つの記録として使う"""
     a = data.get((hand, "pull"))
     if a is None:
         raise ValueError("pull の記録がありません")
     ox, oy, d = fit_hand(a, bins)
     # 手順4があれば位置依存の追加のずれを作る。d["ring"] は table.txt に書くときだけ値が入る
     d["ring"], d["hold"] = None, None
-    h = data.get((hand, "hold"))
-    if h is not None:
-        segs, dropped = segment_hold(h)
+    if holds is None:
+        holds = [data[(hand, "hold")]] if (hand, "hold") in data else []
+    segs = []
+    if holds:
+        segs, dropped = segment_holds(holds)
         ring, note = fit_ring(segs, ox, oy)
         before, after = ring_residual(segs, ox, oy, ring) if ring else (None, None)
-        d["hold"] = {"segments": len(segs), "dropped": dropped, "note": note, "ring": ring,
+        d["hold"] = {"segments": len(segs), "dropped": dropped, "files": len(holds), "note": note, "ring": ring,
                      "before": before, "after": after, "skipped": False}
         if ring and ring["max"] >= RING_MIN:
             # allow_ring=False(動いているドライバーが ring を読めない)なら書かない。書くと古いドライバーはテーブルごと捨てる
@@ -1106,7 +1132,6 @@ def process_hand(data, hand, bins=33, allow_ring=True):
     # デッドゾーンと頭打ちを入れた補正(dz / drift_* 行)。上の off / sat / ring 行は、これを読めないドライバー向けに残す。
     # 張り付き中の握り込みは、新しい補正でも sat 行の向きと幅を使う
     d["dz"] = detect_deadzone([v for (hh, _), v in data.items() if hh == hand])
-    segs = segment_hold(h)[0] if h is not None else []
     drift = choose_drift(a, segs, d["baseline"], d["dz"], bins)
     drift["residual"] = drift_residual(drift, a, segs, d["baseline"])
     d["drift_fit"] = drift
@@ -1270,7 +1295,8 @@ def print_drift(d):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     # 既定は設定フォルダ。ドライバーはそこの table.txt しか読まないので、カレントフォルダに書いても効かない
-    ap.add_argument("--csv", default=None, help="記録(既定: 設定フォルダの samples.csv)")
+    ap.add_argument("--csv", action="append", default=None,
+                    help="記録(既定: 設定フォルダの samples.csv)。何回でも指定でき、別の日の記録などをまとめて使う")
     ap.add_argument("--out", default=None, help="テーブルの書き先(既定: 設定フォルダの table.txt)")
     ap.add_argument("--bins", type=int, default=33)
     args = ap.parse_args()
@@ -1278,21 +1304,27 @@ def main():
         ap.error(f"--bins は {BINS_MIN}〜{BINS_MAX}")
     if args.csv is None or args.out is None:
         cfg = config_dir()
-        args.csv = args.csv or str(cfg / "samples.csv")
+        args.csv = args.csv or [str(cfg / "samples.csv")]
         args.out = args.out or str(cfg / "table.txt")
 
     try:
-        data = load(args.csv)
+        data, holds = load_many(args.csv)
     except ValueError as e:
         sys.exit(f"記録を読めません: {e}")
+    missing = [p for p in args.csv if not os.path.exists(p)]
+    if missing and len(args.csv) > 1:
+        # 1つだけのときは下の「空か、見つかりません」で止まる。まとめるときに1つ欠けても気づけるように
+        sys.exit(f"記録が見つかりません: {', '.join(missing)}")
     hands = sorted({h for h, _ in data if h in ("left", "right")})
     if not hands:
-        sys.exit("samples.csv が空か、見つかりません")
+        sys.exit(f"{', '.join(args.csv)} が空か、見つかりません")
+    if len(args.csv) > 1:
+        print(f"{len(args.csv)} つの記録をまとめて使います")
 
     blocks = {}  # 今回作った手だけ。書く直前に既存のファイルと合わせる
     for hand in hands:
         try:
-            ox, oy, d, tilt = process_hand(data, hand, args.bins)
+            ox, oy, d, tilt = process_hand(data, hand, args.bins, holds=holds.get(hand, []))
             block = fmt_block(hand, ox, oy, d["sat"], d["ring"], d["drift"])
         except ValueError as e:
             print(f"[{hand}] 作れませんでした: {e}")
@@ -1319,7 +1351,8 @@ def main():
                       f" (比べられた {tilt[1]} 方向、うち両側 {tilt[3]}) → {tilt_verdict(*tilt)}")
         hd = d["hold"]
         if hd:
-            print(f"  手順4(倒したままトリガー): 使えた往復 {hd['segments']}、捨てた往復 {hd['dropped']}。{hd['note']}")
+            files = f"({hd['files']} つの記録から)" if hd["files"] > 1 else ""
+            print(f"  手順4(倒したままトリガー){files}: 使えた往復 {hd['segments']}、捨てた往復 {hd['dropped']}。{hd['note']}")
             if hd["ring"]:
                 state = "テーブルに書きます" if d["ring"] else f"{RING_MIN} 未満なので書きません"
                 print(f"  位置依存の追加のずれ: 最大 {hd['ring']['max']:.4f}(半径 {hd['ring']['r']:.2f})→ {state}")

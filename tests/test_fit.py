@@ -562,6 +562,45 @@ check(d["drift"] is not None and abs(d["dz"] - DZ) < 0.002, "process_hand は新
 _, _, d, _ = fit.process_hand(dz_data, "right", allow_ring=False)
 check(d["drift"] is None, "ドライバーが古ければ新しい補正の行は書かない")
 
+# 別の日の記録をまとめる。手順4はファイルごとに往復に分ける(つなげると、録画の終わりで切れた往復と次のファイルの
+# 始めで切れた往復が1つの往復に見え、別の位置の値が混ざる)
+cut1 = dz_hold([90], TRUE_D)[:130]   # 引いている途中で録画が終わる
+cut2 = dz_hold([180], TRUE_D)[130:]  # 引いている途中から録画が始まる
+parts = [np.r_[dz_hold([0], TRUE_D), cut1], np.r_[cut2, dz_hold([270], TRUE_D)]]
+segs, dropped = fit.segment_holds(parts)
+angs = sorted(round(math.degrees(math.atan2(s["p"][1], s["p"][0]))) % 360 for s in segs)
+check(angs == [0, 270] and dropped == 2, f"手順4はファイルごとに往復に分け、ファイルの境目で切れた往復は捨てる ({angs}, {dropped})")
+
+
+def save_rows(path, hand, phase, a):
+    tcf_common.save_phase_rows(path, hand, phase, [(hand, phase, f"{i / 90:.4f}", f"{t:.5f}", f"{x:.5f}", f"{y:.5f}")
+                                                   for i, (t, x, y) in enumerate(a)])
+
+
+tmpd = Path(tempfile.mkdtemp(prefix="tcf_many_"))
+try:
+    c1, c2, tbl = tmpd / "day1.csv", tmpd / "day2.csv", tmpd / "table.txt"
+    save_rows(c1, "right", "pull", pull_dz)
+    save_rows(c1, "right", "hold", dz_hold(EIGHT[:4], TRUE_D))
+    save_rows(c2, "right", "hold", dz_hold(EIGHT[4:], TRUE_D))
+    data, holds = fit.load_many([str(c1), str(c2)])
+    check(len(holds["right"]) == 2 and len(data[("right", "hold")]) == sum(len(h) for h in holds["right"]),
+          "load_many は同じ手・同じ手順をつなげ、手順4はファイルごとにも返す")
+    _, _, d, _ = fit.process_hand(data, "right", holds=holds["right"])
+    check(d["hold"]["segments"] == 8 and d["hold"]["files"] == 2, f"2つの記録の手順4をまとめて使う ({d['hold']['segments']} 往復)")
+    run = lambda *csvs: subprocess.run([sys.executable, str(ROOT / "tools" / "fit.py"), *sum((["--csv", str(c)] for c in csvs), []),
+                                        "--out", str(tbl)], capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=300)
+    r = run(c1, c2)
+    check(r.returncode == 0 and "2 つの記録" in r.stdout and "使えた往復 8" in r.stdout and tbl.exists(),
+          f"fit.py は --csv を何回でも受け取り、まとめてテーブルを作る ({r.returncode} {r.stderr[-200:]})")
+    tbl.unlink()
+    r = run(c1, tmpd / "nothing.csv")
+    check(r.returncode != 0 and "nothing.csv" in r.stderr and not tbl.exists(),
+          "まとめる記録の1つが見つからなければ、テーブルを書かずに止まる")
+finally:
+    shutil.rmtree(tmpd, ignore_errors=True)
+
 # C++ の補正と一致するか(ビルドした test_compensate があるときだけ)
 import os  # noqa: E402
 import subprocess  # noqa: E402
