@@ -2,7 +2,9 @@
 """tools/fit.py の位置依存まわりのテスト。
 
 - 位置依存の確認(tilt_check): 端で半径1に頭打ちするだけでは「位置依存あり」と言わず、本物の位置依存は見つけるか
-- 手順4 hold から作る追加のずれ(ring): 往復の切り出し、作らない条件、位置依存が無いときに書かないか"""
+- 手順4 hold から作る追加のずれ(ring): 往復の切り出し、作らない条件、位置依存が無いときに書かないか
+- デッドゾーンと頭打ちを入れた補正(dz / drift_* 行): デッドゾーンの検出、隠れたずれの復元、向きごとの倍率を交差検証で
+  書くかどうか、古いドライバー向けに外すか、C++ の補正(test_compensate --replay)と一致するか"""
 import math
 import sys
 from pathlib import Path
@@ -400,12 +402,55 @@ try:
         check(True, "fit_hand に bins=1 を渡すと ValueError")
 
     # measure.py の引数は SteamVR に繋ぐ前に確かめる(--seconds nan だと記録が終わらなかった)
-    for bad in (["--seconds", "nan"], ["--seconds", "inf"], ["--seconds", "0"], ["--stick-axis", "9"]):
+    for bad in (["--seconds", "nan"], ["--seconds", "inf"], ["--seconds", "0"], ["--stick-axis", "9"], ["--check"]):
         r = subprocess.run([sys.executable, str(ROOT / "tools" / "measure.py"), "--hand", "left", "--phase", "pull", *bad],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                            env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
         check(r.returncode == 2 and "SteamVR" not in r.stderr + r.stdout and not (tmpd / "cfg").exists(),
               f"measure.py {' '.join(bad)} は VR に繋ぐ前に引数のエラー ({r.returncode})")
+    # --out のフォルダは記録の前に作る(無いフォルダを指定すると、記録してから保存で落ちて録った分を失っていた)
+    def run_measure(out):
+        return subprocess.run([sys.executable, str(ROOT / "tools" / "measure.py"), "--hand", "left", "--phase", "pull",
+                               "--out", str(out)],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                              env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
+    # --check は手だけ要り、手順とは一緒に使えない(手順の引数は上で --phase pull を付けているので、--check で弾かれる)
+    r = subprocess.run([sys.executable, str(ROOT / "tools" / "measure.py"), "--check", "--seconds", "5"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                       env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
+    check(r.returncode == 2 and "--hand" in r.stderr and "SteamVR" not in r.stderr + r.stdout,
+          f"measure.py --check に --hand が無ければ VR に繋ぐ前にエラー ({r.returncode})")
+    # --check の記録: 補正前(共有メモリ)と補正後(SteamVR)を同じ行に並べる
+    import time as _time  # noqa: E402
+    import measure  # noqa: E402
+
+    class FakeShm:
+        def get(self, hand):
+            return (0.5, -0.25, 0.75)
+
+        def version(self):
+            return 4
+    saved = (measure.RawShm, measure.find_controller, measure.read, _time.sleep)
+    measure.RawShm, measure.find_controller = FakeShm, lambda *a: 0
+    measure.read = lambda *a: (0.75, 0.4, -0.2)
+    _time.sleep = lambda s: None
+    try:
+        out = tmpd / "check.csv"
+        measure.check_output(None, None, type("A", (), {"hand": "left", "seconds": 0.05, "out": str(out),
+                                                        "stick_axis": 0, "trigger_axis": 1})())
+        rows = list(__import__("csv").reader(out.open(encoding="utf-8")))
+        check(rows[0] == measure.CHECK_HEADER and len(rows) > 100 and rows[1][1:] == ["0.75000", "0.50000", "-0.25000",
+                                                                                     "0.75000", "0.40000", "-0.20000"],
+              "measure.py --check は補正前と補正後の値を同じ行に記録する")
+    finally:
+        measure.RawShm, measure.find_controller, measure.read, _time.sleep = saved
+    run_measure(tmpd / "new" / "sub" / "s.csv")  # この先は SteamVR が無いので落ちてよい
+    check((tmpd / "new" / "sub").is_dir(), "measure.py は --out の無いフォルダを、SteamVR に繋ぐ前に作る")
+    (tmpd / "afile").write_text("x", encoding="utf-8")
+    for bad_out in (tmpd / "afile" / "s.csv", tmpd / "new"):
+        r = run_measure(bad_out)
+        check(r.returncode == 2 and "SteamVR" not in r.stderr + r.stdout and "--out" in r.stderr,
+              f"measure.py --out {bad_out.name} は書けないので VR に繋ぐ前にエラー ({r.returncode})")
 finally:
     shutil.rmtree(tmpd, ignore_errors=True)
 
@@ -455,6 +500,183 @@ check(fit.circle_problem("circle1", c1_light) is not None and fit.tilt_check(c0,
 check(fit.circle_problem("circle1", c1_full) is None and fit.circle_problem("circle0", c0) is None
       and fit.tilt_check(c0, c1_full, (0, 0), ox, oy) is not None, "録画で合格した円は、解析でも使える")
 check(fit.circle_problem("circle0", circle(0.0, 0.4, none)) is not None, "端まで倒していない円は不合格")
+
+
+# ---------- デッドゾーンと頭打ちを入れた補正(dz / drift_* 行) ----------
+DZ = 0.1
+TRUE_D = lambda t: (-0.12 * t + 1j * -0.08 * t * t)  # gen_synth.py の右手と同じ。|D| が 0.1 を超えるのは t≈0.75 から
+
+
+def dz_clip(z):
+    """コントローラーが送る値: 半径 DZ 未満は 0、半径1で頭打ち"""
+    r = abs(z)
+    return 0j if r < DZ else (z / r if r > 1 else z)
+
+
+def dz_pull(true_d, n=400, squeeze=None):
+    """中心で引いて戻す記録(DZ と頭打ちつき)。squeeze=(向き, 最大) なら引き切ったところで握り込む"""
+    rows = [(0.0, 0.0, 0.0)] * 60
+    for tr in np.r_[np.linspace(0, 1, n), np.linspace(1, 0, n)]:
+        z = dz_clip(true_d(tr))
+        rows.append((tr, z.real, z.imag))
+    if squeeze:
+        for i in range(90):
+            z = dz_clip(true_d(1.0) + squeeze[0] * squeeze[1] * math.sin(math.pi * i / 89))
+            rows.append((1.0, z.real, z.imag))
+    return np.array(rows)
+
+
+def dz_hold(angles, true_d, gain=lambda deg: 1.0, radius=1.0):
+    """各向きの端(radius)に当てて、トリガーを1往復。ずれは gain(向き)·D(t)"""
+    rows = []
+    for deg in angles:
+        p = radius * complex(math.cos(math.radians(deg)), math.sin(math.radians(deg)))
+        for i in range(30 + 200 + 30):
+            u = (i - 30) / 199
+            tr = 0.0 if i < 30 or i >= 230 else 0.5 - 0.5 * math.cos(2 * math.pi * u)
+            z = dz_clip(p + gain(deg) * true_d(tr))
+            rows.append((tr, z.real, z.imag))
+    return np.array(rows)
+
+
+pull_dz = dz_pull(TRUE_D)
+check(abs(fit.detect_deadzone([pull_dz]) - DZ) < 0.002, f"デッドゾーン 0.1 を見つける ({fit.detect_deadzone([pull_dz])})")
+check(fit.detect_deadzone([hold_rec(EIGHT, lin_drift)]) == 0.0, "0 が無い記録ではデッドゾーン無し")
+rim_only = np.r_[np.zeros((60, 3)), circle(0.0, 1.0, none)]
+check(fit.detect_deadzone([rim_only]) == 0.0, "0 と端の円しか無い記録では、端の値をデッドゾーンと取り違えない")
+noisy = np.c_[np.zeros(200), np.random.default_rng(0).normal(0, 0.01, (200, 2))]
+noisy[:40, 1:] = 0
+check(fit.detect_deadzone([noisy]) == 0.0, "中心のまわりに小さな値があればデッドゾーン無し")
+
+segs_dz, _ = fit.segment_hold(dz_hold(EIGHT, TRUE_D))
+g = fit.fit_drift(pull_dz, segs_dz, (0.0, 0.0), DZ)
+Dfit = np.asarray(g["x"]) + 1j * np.asarray(g["y"])
+err = np.abs(Dfit - TRUE_D(centers)).max()
+check(err < 0.01, f"中心ではデッドゾーンに隠れた区間のずれも、端の記録から復元する (真値との差 {err:.4f})")
+g0 = fit.fit_drift(pull_dz, [], (0.0, 0.0), DZ)
+D0 = np.asarray(g0["x"]) + 1j * np.asarray(g0["y"])
+vis = np.abs(TRUE_D(centers)) > 0.11
+check(np.abs(D0 - TRUE_D(centers))[vis].max() < 0.01 and np.abs(D0).max() < 0.2,
+      "手順4が無くても、見えている区間は合い、隠れた区間はデッドゾーンより大きくしない")
+
+# 補正の性質(test_compensate.cpp の drift の単体テストと同じ値)
+h = {"dz": 0.1, "x": [0.0, 0.2], "y": [0.0, 0.0], "ring": None}
+st = fit.DriftState(h)
+check(st.step(0.3, 0, 0) == (0.0, 0.0) and st.step(1.0, 0.2, 0) == (0.0, 0.0), "DriftState: 中心では 0(逆向きに動かない)")
+check(np.allclose(st.step(1.0, 0, 0), (-0.1, 0)), "DriftState: ずれがデッドゾーンより大きいのに 0 なら逆向きに倒している")
+check(np.allclose(st.step(1.0, 1.0, 0), (1.0, 0)), "DriftState: 外向きのずれが頭打ちで消えた端では引かない")
+check(np.allclose(st.step(1.0, 0.9, 0), (0.7, 0)) and np.allclose(st.step(1.0, 0.95, 0), (0.85, 0)),
+      "DriftState: 端の帯 (0.9〜1) だけ連続に伸ばす")
+
+# 向きごとの倍率は、交差検証で効くときだけ書く
+smooth = lambda deg: 1 + 0.5 * math.cos(math.radians(deg))
+g = fit.choose_drift(pull_dz, fit.segment_hold(dz_hold(EIGHT, TRUE_D, smooth, radius=0.5))[0], (0.0, 0.0), DZ)
+check(g["ring"] is not None and g["cv"][1] < g["cv"][0] * 0.7,
+      f"向きでなめらかに変わる位置依存は、抜いた往復でも当たるので書く (誤差 {g['cv'][0]:.4f} → {g['cv'][1]:.4f})")
+jumpy = dict(zip(EIGHT, [1.9, 0.4, 1.6, 0.5, 1.8, 0.3, 1.7, 0.6]))
+g = fit.choose_drift(pull_dz, fit.segment_hold(dz_hold(EIGHT, TRUE_D, jumpy.get, radius=0.5))[0], (0.0, 0.0), DZ)
+check(g["ring_fitted"] is not None and g["ring"] is None,
+      f"隣の向きから予測できない位置依存は、入れるとかえって悪くなるので書かない (誤差 {g['cv'][0]:.4f} / {g['cv'][1]:.4f})")
+g = fit.choose_drift(pull_dz, segs_dz, (0.0, 0.0), DZ)
+check(g["ring"] is None, "位置依存が無ければ drift_ring を書かない")
+
+# 書き出しと、古いドライバー向けに外す
+blk = fit.fmt_block("right", ox, oy, None, None, {**g, "dz": DZ})
+check(any(l.startswith("dz ") for l in blk) and any(l.startswith("drift_x ") for l in blk), "dz / drift_* 行を書く")
+kept, stripped = fit.strip_ring(blk)
+check(stripped and not any(l.split()[0] in fit.DRIFT_KEYS for l in kept) and any(l.startswith("off_x ") for l in kept),
+      "ring より前のドライバー向けには dz / drift_* 行も外し、off 行は残す")
+dz_data = {("right", "pull"): pull_dz, ("right", "hold"): dz_hold(EIGHT, TRUE_D)}
+_, _, d, _ = fit.process_hand(dz_data, "right")
+check(d["drift"] is not None and abs(d["dz"] - DZ) < 0.002, "process_hand は新しい補正も作る")
+_, _, d, _ = fit.process_hand(dz_data, "right", allow_ring=False)
+check(d["drift"] is None, "ドライバーが古ければ新しい補正の行は書かない")
+
+# 別の日の記録をまとめる。手順4はファイルごとに往復に分ける(つなげると、録画の終わりで切れた往復と次のファイルの
+# 始めで切れた往復が1つの往復に見え、別の位置の値が混ざる)
+cut1 = dz_hold([90], TRUE_D)[:130]   # 引いている途中で録画が終わる
+cut2 = dz_hold([180], TRUE_D)[130:]  # 引いている途中から録画が始まる
+parts = [np.r_[dz_hold([0], TRUE_D), cut1], np.r_[cut2, dz_hold([270], TRUE_D)]]
+segs, dropped = fit.segment_holds(parts)
+angs = sorted(round(math.degrees(math.atan2(s["p"][1], s["p"][0]))) % 360 for s in segs)
+check(angs == [0, 270] and dropped == 2, f"手順4はファイルごとに往復に分け、ファイルの境目で切れた往復は捨てる ({angs}, {dropped})")
+
+
+def save_rows(path, hand, phase, a):
+    tcf_common.save_phase_rows(path, hand, phase, [(hand, phase, f"{i / 90:.4f}", f"{t:.5f}", f"{x:.5f}", f"{y:.5f}")
+                                                   for i, (t, x, y) in enumerate(a)])
+
+
+tmpd = Path(tempfile.mkdtemp(prefix="tcf_many_"))
+try:
+    c1, c2, tbl = tmpd / "day1.csv", tmpd / "day2.csv", tmpd / "table.txt"
+    save_rows(c1, "right", "pull", pull_dz)
+    save_rows(c1, "right", "hold", dz_hold(EIGHT[:4], TRUE_D))
+    save_rows(c2, "right", "hold", dz_hold(EIGHT[4:], TRUE_D))
+    data, holds = fit.load_many([str(c1), str(c2)])
+    check(len(holds["right"]) == 2 and len(data[("right", "hold")]) == sum(len(h) for h in holds["right"]),
+          "load_many は同じ手・同じ手順をつなげ、手順4はファイルごとにも返す")
+    _, _, d, _ = fit.process_hand(data, "right", holds=holds["right"])
+    check(d["hold"]["segments"] == 8 and d["hold"]["files"] == 2, f"2つの記録の手順4をまとめて使う ({d['hold']['segments']} 往復)")
+    run = lambda *csvs: subprocess.run([sys.executable, str(ROOT / "tools" / "fit.py"), *sum((["--csv", str(c)] for c in csvs), []),
+                                        "--out", str(tbl)], capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=300)
+    r = run(c1, c2)
+    check(r.returncode == 0 and "2 つの記録" in r.stdout and "使えた往復 8" in r.stdout and tbl.exists(),
+          f"fit.py は --csv を何回でも受け取り、まとめてテーブルを作る ({r.returncode} {r.stderr[-200:]})")
+    tbl.unlink()
+    r = run(c1, tmpd / "nothing.csv")
+    check(r.returncode != 0 and "nothing.csv" in r.stderr and not tbl.exists(),
+          "まとめる記録の1つが見つからなければ、テーブルを書かずに止まる")
+finally:
+    shutil.rmtree(tmpd, ignore_errors=True)
+
+# C++ の補正と一致するか(ビルドした test_compensate があるときだけ)
+import os  # noqa: E402
+import subprocess  # noqa: E402
+
+exe = os.environ.get("TCF_TEST_COMPENSATE")
+if not exe:
+    print("skip: TCF_TEST_COMPENSATE が無いので C++ の補正との一致は確かめない")
+else:
+    sq = {"dx": -0.8, "dy": -0.6, "c": 0.0, "lo": 0.15, "hi": 0.25, "qo": 0.0, "mid": 0.2}
+    sq["reach"] = [1.0] * 4
+    dzd = {("right", "pull"): dz_pull(TRUE_D, squeeze=(-0.8 - 0.6j, 0.08)),
+           ("right", "hold"): dz_hold(EIGHT, TRUE_D, smooth, radius=0.5)}
+    _, _, d, _ = fit.process_hand(dzd, "right")
+    tmpd = Path(tempfile.mkdtemp(prefix="tcf_replay_"))
+    try:
+        tbl = tmpd / "table.txt"
+        fit.write_blocks(str(tbl), {"right": fit.fmt_block("right", ox, oy, d["sat"], d["ring"], d["drift"])})
+        # 書いた表を読み直したもので Python 側も補正する(小数5桁に丸めた値で比べる)
+        vals = {l.split()[0]: [float(v) for v in l.split()[1:]] for l in fit.read_existing(str(tbl))["right"][1:]}
+        rg = None
+        if "drift_ring" in vals:
+            R, n = vals["drift_ring"]
+            rows = lambda k: [vals[k][i * BINS:(i + 1) * BINS] for i in range(int(n))]
+            rg = {"r": R, "x": rows("drift_ring_x"), "y": rows("drift_ring_y")}
+        zone = dict(zip(("dx", "dy", "c", "lo", "hi", "qo", "mid"), vals["sat"]))
+        drift = {"dz": vals["dz"][0], "x": vals["drift_x"], "y": vals["drift_y"], "ring": rg}
+        rng = np.random.default_rng(1)
+        streams = list(dzd.values()) + [circle(1.0, 1.05, none), circle(0.6, 0.7, none)]
+        # 握り込み中に端へ倒す・0 に戻る などを含めた乱れた入力
+        walk = np.c_[np.clip(np.r_[np.linspace(0, 1, 50), np.ones(150), np.linspace(1, 0.9, 20)], 0, 1),
+                     np.cumsum(rng.normal(0, 0.05, (220, 2)), axis=0)]
+        walk[:, 1:] = [(lambda z: (z.real, z.imag))(dz_clip(complex(*v))) for v in walk[:, 1:]]
+        streams.append(walk)
+        worst, rows_n = 0.0, 0
+        for a in streams:
+            inp = "\n".join(f"{t:.6f} {x:.6f} {y:.6f}" for t, x, y in a) + "\n"
+            out = subprocess.run([exe, "--replay", str(tbl), "right"], input=inp, capture_output=True, text=True,
+                                 check=True).stdout.split()
+            cpp = np.array(out, dtype=float).reshape(-1, 2)
+            stp = fit.DriftState(drift, zone)
+            py = np.array([stp.step(float(f"{t:.6f}"), float(f"{x:.6f}"), float(f"{y:.6f}")) for t, x, y in a])
+            worst = max(worst, float(np.abs(cpp - py).max()))
+            rows_n += len(a)
+        check(worst < 5e-4, f"C++ の補正と Python の DriftState が一致する ({rows_n} サンプル、最大差 {worst:.2e})")
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
 
 print("ALL PASSED" if not fails else f"FAILED ({fails})")
 sys.exit(1 if fails else 0)

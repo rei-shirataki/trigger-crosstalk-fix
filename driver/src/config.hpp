@@ -200,8 +200,11 @@ class Reloader {
     if (tcf::parse_tables(text, t, &err)) {
       sinks_.set_tables(t);
       table_loaded_ = true;
-      log(std::string("table.txt を読み込みました (左:") + (t.left.valid() ? "あり" : "なし") +
-          " 右:" + (t.right.valid() ? "あり" : "なし") + ")");
+      // 「新しい補正」は dz / drift_* 行(デッドゾーンと端の頭打ちを入れた補正)を使っていること
+      auto state = [](const tcf::HandTable& h) {
+        return std::string(!h.valid() ? "なし" : h.has_drift() ? "あり・新しい補正" : "あり");
+      };
+      log("table.txt を読み込みました (左:" + state(t.left) + " 右:" + state(t.right) + ")");
     } else {
       log("table.txt を読めません: " + err + "(前のテーブルのままにします)");
     }
