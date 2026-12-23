@@ -402,7 +402,7 @@ try:
         check(True, "fit_hand に bins=1 を渡すと ValueError")
 
     # measure.py の引数は SteamVR に繋ぐ前に確かめる(--seconds nan だと記録が終わらなかった)
-    for bad in (["--seconds", "nan"], ["--seconds", "inf"], ["--seconds", "0"], ["--stick-axis", "9"]):
+    for bad in (["--seconds", "nan"], ["--seconds", "inf"], ["--seconds", "0"], ["--stick-axis", "9"], ["--check"]):
         r = subprocess.run([sys.executable, str(ROOT / "tools" / "measure.py"), "--hand", "left", "--phase", "pull", *bad],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                            env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
@@ -414,6 +414,36 @@ try:
                                "--out", str(out)],
                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                               env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
+    # --check は手だけ要り、手順とは一緒に使えない(手順の引数は上で --phase pull を付けているので、--check で弾かれる)
+    r = subprocess.run([sys.executable, str(ROOT / "tools" / "measure.py"), "--check", "--seconds", "5"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                       env={**__import__("os").environ, "TCF_DIR": str(tmpd / "cfg")})
+    check(r.returncode == 2 and "--hand" in r.stderr and "SteamVR" not in r.stderr + r.stdout,
+          f"measure.py --check に --hand が無ければ VR に繋ぐ前にエラー ({r.returncode})")
+    # --check の記録: 補正前(共有メモリ)と補正後(SteamVR)を同じ行に並べる
+    import time as _time  # noqa: E402
+    import measure  # noqa: E402
+
+    class FakeShm:
+        def get(self, hand):
+            return (0.5, -0.25, 0.75)
+
+        def version(self):
+            return 4
+    saved = (measure.RawShm, measure.find_controller, measure.read, _time.sleep)
+    measure.RawShm, measure.find_controller = FakeShm, lambda *a: 0
+    measure.read = lambda *a: (0.75, 0.4, -0.2)
+    _time.sleep = lambda s: None
+    try:
+        out = tmpd / "check.csv"
+        measure.check_output(None, None, type("A", (), {"hand": "left", "seconds": 0.05, "out": str(out),
+                                                        "stick_axis": 0, "trigger_axis": 1})())
+        rows = list(__import__("csv").reader(out.open(encoding="utf-8")))
+        check(rows[0] == measure.CHECK_HEADER and len(rows) > 100 and rows[1][1:] == ["0.75000", "0.50000", "-0.25000",
+                                                                                     "0.75000", "0.40000", "-0.20000"],
+              "measure.py --check は補正前と補正後の値を同じ行に記録する")
+    finally:
+        measure.RawShm, measure.find_controller, measure.read, _time.sleep = saved
     run_measure(tmpd / "new" / "sub" / "s.csv")  # この先は SteamVR が無いので落ちてよい
     check((tmpd / "new" / "sub").is_dir(), "measure.py は --out の無いフォルダを、SteamVR に繋ぐ前に作る")
     (tmpd / "afile").write_text("x", encoding="utf-8")
